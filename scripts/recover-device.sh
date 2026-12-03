@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-serial="${1:?Usage: $0 <adb-serial>}"
+serial="${1:?Usage: $0 <adb-serial> [expected-model]}"
+expected_model="${2:-}"
 model="$(adb -s "$serial" shell getprop ro.product.model | tr -d '\r')"
-if [[ "$model" != OPD2413 ]]; then
-    printf 'Refusing to modify unexpected device: %s (%s)\n' "$serial" "$model" >&2
+if [[ -n "$expected_model" && "$model" != "$expected_model" ]]; then
+    printf 'Refusing to modify unexpected device: %s (%s, expected %s)\n' "$serial" "$model" "$expected_model" >&2
     exit 1
 fi
 
+printf 'Removing OneShade from %s (%s)...\n' "$serial" "$model"
 # Removing this APK leaves LuckyTool, LSPosed, and all other modules intact.
 adb -s "$serial" uninstall io.github.ffdvdgd.oneshade
 adb -s "$serial" shell 'su -c "kill $(pidof com.android.systemui)"'

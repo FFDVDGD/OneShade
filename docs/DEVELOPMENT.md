@@ -1,6 +1,6 @@
 # OneShade 开发文档
 
-本文介绍构建、Hook、布局、动画和触摸路由。测试步骤见 [TESTING.md](TESTING.md)，签名与发布见 [LSPOSED.md](LSPOSED.md)。运行时实现位于 `app/src/main/java/io/github/ffdvdgd/oneshade/DualShadeHook.java`。
+本文介绍构建、Hook、布局、动画和触摸路由。测试步骤见 [TESTING.md](TESTING.md)，签名与发布见 [LSPOSED.md](LSPOSED.md)。运行时实现位于 `app/src/main/java/io/github/ffdvdgd/oneshade/DualShadeHook.java` 与 `SystemUiCompat.java`。
 
 ## 1. 目标与不做的事情
 
@@ -9,14 +9,15 @@
 - 不绘制替代通知、不复制通知数据、不使用悬浮窗或通知监听服务。
 - 不修改系统 APK、数据库、锁屏认证、通知隐私设置或其他模块配置。
 - 不创建常驻服务；模块代码由 LSPosed 加载到 SystemUI 进程。
-- 不提供通用 OnePlus / ColorOS 适配层，不保证未验证设备或固件。
+- 不承诺所有 ColorOS / Oplus 机型与固件均可用；已移除机型白名单并采用通用运行时匹配，但未验证设备仅按现状（as is）提供。
 - 不强制所有动画逐帧相同，不修改原生弹簧参数。
 
 ## 2. 工程与构建
 
 | 路径 | 职责 |
 | --- | --- |
-| `app/src/main/java/.../DualShadeHook.java` | 全部运行时 Hook、布局及触摸路由 |
+| `app/src/main/java/.../DualShadeHook.java` | 运行时 Hook、状态同步、布局及触摸路由 |
+| `app/src/main/java/.../SystemUiCompat.java` | R8 名称／参数重排匹配、字段／方法动态解析与降级辅助 |
 | `app/src/main/resources/META-INF/xposed/java_init.list` | 现代 API 入口类声明 |
 | `app/src/main/resources/META-INF/xposed/module.prop` | 最低／目标 API 102 与 `staticScope=true` |
 | `app/src/main/resources/META-INF/xposed/scope.list` | 静态作用域，仅 `com.android.systemui` |
@@ -25,7 +26,7 @@
 | `scripts/recover-device.sh` | 指定设备卸载本模块并重启 SystemUI |
 | `.github/workflows/build.yml` | debug / release 构建及 lint，不签名、不部署 |
 
-构建配置：Gradle 8.13、Android Gradle Plugin 8.13.2、Java 源码级别 17、compile / min / target SDK 36。推荐使用 JDK 21。`io.github.libxposed:api:102.0.0` 使用 `compileOnly`，运行时由框架提供。
+构建配置：Gradle 8.13、Android Gradle Plugin 8.13.2、Java 源码级别 17、minSdk 35、compile / target SDK 36。推荐使用 JDK 21。`io.github.libxposed:api:102.0.0` 使用 `compileOnly`，运行时由框架提供。
 
 ```sh
 export ANDROID_HOME='/你的/Android/SDK'
@@ -47,9 +48,9 @@ Windows 使用 `gradlew.bat`。首次构建需要访问 Google Maven、Maven Cen
 
 ## 3. 加载与兼容边界
 
-入口继承 `XposedModule`，在 `onPackageReady` 使用最终应用 ClassLoader，检查包名 `com.android.systemui` 与 `Build.MODEL == OPD2413`，不检查固件或 SystemUI 的精确版本。注册 Hook 后，在页控制器的 `onInit` **完成之后**读取视图和控制器，创建 `DualShade` 并记录实际 SystemUI 版本。
+入口继承 `XposedModule`，在 `onPackageReady` 使用最终应用 ClassLoader，仅检查包名 `com.android.systemui`，不检查 `Build.MODEL`、固件或 SystemUI 的精确版本。先按能力探测核心 Oplus 分离模式类与触摸处理器；缺失时直接记录日志并保持静默，不安装任何 Hook。注册 Hook 后，在页控制器的 `onInit` **完成之后**动态解析控制器、视图与方法句柄，创建 `DualShade` 并记录实际设备型号、API 与 SystemUI 版本。
 
-初始化前 `shade` 为 `null`，联动 Hook 不启动双栏。按名称枚举声明的方法并注册现代 interceptor；找不到必需 Hook 方法时立即报错，撤销已注册的本模块 Hook，避免留下部分联动。字段和调用方法使用缓存的 Java 反射，不引入旧 API 兼容桥。
+初始化前 `shade` 为 `null`，联动 Hook 不启动双栏。方法匹配支持 R8 合并／改名产生的 `$N` 数字后缀（同时排除 `$default`、`$lambda$N` 等合成桥接）以及参数顺序与重载变化：核心 Hook（`onInit`、两路展开进度、互斥收起保护、触摸路由）缺失时立即报错并撤销全部已注册 Hook；可选优化或具备回退路径的 Hook（如上滑提前收起、独立 QS fling、重复状态图标隐藏等）缺失时记录警告并自动降级，避免不必要地阻断其他设备。字段与调用句柄在 `DualShade` 构造阶段解析并缓存，不引入旧 Xposed API 兼容桥。
 
 `module.prop` 声明最低／目标 API 102 和 `staticScope=true`，`scope.list` 仅包含 `com.android.systemui`。框架不允许扩展作用域，用户仍需启用模块和系统界面。
 
@@ -57,10 +58,10 @@ Windows 使用 `gradlew.bat`。首次构建需要访问 Google Maven、Maven Cen
 
 1. 当前实例没有被错误处理禁用。
 2. 当前资源配置是横屏。
-3. `isKeyguardVisible$1()` 返回 false。
-4. `getEnableSeparateNotificationAndQS().getValue()` 返回 true。
+3. 锁屏未显示（优先匹配 pager 的 `isKeyguardVisible` / `isKeyguardVisible$N`，缺失时依次回退到 `NotificationPanelViewController` 的 `isKeyguardShowing` / `isOnKeyguard`、`mBarState != 0` 与 `KeyguardManager.isKeyguardLocked()`）。
+4. 分离模式已开启（优先读取 `separateNotificationAndQSState`，缺失时按包含 `getEnableSeparateNotificationAndQS` / `isEnableSeparateNotificationAndQS` 的字段或直接方法解析，兼容 `StateFlow`/`LiveData` 与直接返回 `boolean`）。
 
-Android 16 是安装下限。新固件的私有 API 变化通过适配解决，不增加固件白名单；已测环境见[验证记录](TESTING.md#验证记录)。
+Android 15（API 35，ColorOS 15 引入分离模式）是安装下限。其他设备与新固件按现状提供，私有 API 变化通过通用探测与降级尽量兼容；已测基准环境见[验证记录](TESTING.md#验证记录)。
 
 ## 4. 控制器、视图与调用关系
 
@@ -98,23 +99,22 @@ Android 16 是安装下限。新固件的私有 API 变化通过适配解决，�
 
 ## 5. Hook 表
 
-下列名称是该设备私有 API，尤其 `$1`、`$9` 等后缀可能随编译改变。
+下列名称为 Oplus / AOSP SystemUI 私有 API；运行时通过 `SystemUiCompat` 自动兼容 `$N` 数字后缀、父类继承与 R8 参数重排，并按必需／可降级分层处理。
 
-| 所属类／方法 | 阶段 | 用途 |
+| 所属类／方法 | 阶段 | 用途与兼容策略 |
 | --- | --- | --- |
-| pager `onInit` | after | 捕获完成初始化的对象，记录实际 SystemUI 版本 |
-| pager `updateQSExpandFraction` / `updateNotifyExpandFraction` | before + after | 在原始回调内抑制互斥收起，之后保存两个原生进度并联动 |
-| notification `fling` | before | 第 4 个参数是 expand；在原生收起开始时联动另一栏 |
-| QS animator `onFling` | before | 第 2 个参数是 expand；联动通知原生动画 |
-| QS animator `onTouchMove` | before | 仅在模块分发 QS 触摸时读取原始目标，提前联动上滑收起 |
-| pager `notifySeparateQSEndMotionEvent` / `notifyNTEndMotionEvent` | before + after | 在判定为展开的结束事件中抑制另一套互斥收起策略 |
-| notification `collapseNotifPanelWithoutAnimate` / QS manager `collapseQSPanel` | before | 仅在上述回调深度大于 0 时阻止互斥收起 |
-| pager `getDownOnQsArea` | before | 适用状态下初次左右下拉均走原生通知入口 |
-| QS `SeparateQSHost.getNtIsFullCollapsed` | before | 分发 QS 触摸期间临时解除通知展开导致的按钮拦截 |
-| notification `updateVisibility$9` | after | 刷新共存布局或恢复原布局 |
-| pager `updateNotificationPanelAlpha` | before | 双栏期间避免页控制器隐藏通知页 |
-| pager `TouchHandler.onInterceptTouchEvent` | before | 已展开后的新手势由模块选择实际命中栏 |
-| pager `TouchHandler.onTouchEvent` | before | 按选定栏分发整个手势流 |
+| pager `onInit` | after | 必需；捕获完成初始化的对象，重初始化前先清理旧实例并记录实际 SystemUI 版本 |
+| pager `updateQSExpandFraction` / `updateNotifyExpandFraction` | before + after | 必需；按 `float` 参数位置匹配，在原始回调内抑制互斥收起，之后保存进度并联动 |
+| notification `fling` | before | 按参数签名自动识别 `expand` 布尔参数（兼容标准 AOSP 与 R8 重排）；缺失时回退到 `notifyNTEndMotionEvent` / `collapse` |
+| QS animator `onFling` | before | 按 `boolean` 参数位置匹配；类或方法缺失时回退到 `notifySeparateQSEndMotionEvent` 与 `collapseQSPanel` |
+| QS animator `onTouchMove` | before | 可选优化；仅在同时匹配 `getDefaultSettingEngine()` 时启用，异常时仅关闭提前联动 |
+| pager `notifySeparateQSEndMotionEvent` / `notifyNTEndMotionEvent` | before + after | 展开结束时抑制第二套互斥收起策略；未挂上独立 fling Hook 时兼作收起回退触发 |
+| notification `collapseNotifPanelWithoutAnimate` / QS manager `collapseQSPanel` | before | 至少匹配其一；仅在展开回调深度大于 0 时按返回类型安全返回默认值阻止互斥收起 |
+| pager `getDownOnQsArea` | before | 可选；适用状态下初次左右下拉均走原生通知入口 |
+| QS `SeparateQSHost.getNtIsFullCollapsed` | before | 按原内部类名→所有内部类→QS 自身／字段类型→顶层类依次探测；分发 QS 触摸期间解除通知拦截 |
+| notification `updateVisibility`（含 `$N`） | after | 自动匹配任意 `$N` 后缀及父类声明；刷新共存布局或恢复原布局 |
+| pager `updateNotificationPanelAlpha` | before | 自动定位 `float` alpha 参数位置；双栏期间避免页控制器隐藏通知页 |
+| pager `TouchHandler` `onInterceptTouchEvent` / `onTouchEvent` | before | 必需；按原内部类名→内部类扫描→字段类型扫描定位，精确匹配 `(MotionEvent) -> boolean` 并按选定栏分发手势 |
 
 “before / after”指 interceptor 中 `chain.proceed()` 前后的逻辑。展开回调深度使用 `try/finally` 成对增减；跳过原方法直接返回，修改参数则复制参数数组后 `chain.proceed(args)`。
 
@@ -151,13 +151,21 @@ Android 16 是安装下限。新固件的私有 API 变化通过适配解决，�
 
 ## 7. 布局与重复 UI
 
-`layoutLeft(view)` 将静态 `getLeft()` 与祖先滚动偏移累加到 pager 坐标，不使用含动画变换的屏幕坐标。右栏边界是 `personal_tiles_container` 的布局起点加左 padding。
+`layoutLeft(view)` 将静态 `getLeft()` 与祖先滚动偏移累加到 pager 坐标，不使用含动画变换的屏幕坐标（当目标视图不在 pager 子树内时以窗口根对齐）。右栏边界优先读取 `personal_tiles_container` 的布局起点加左 padding；若该 ID 不存在，依次回退到常见 QS 容器 ID、基于 `qsPanelView` 右侧可见块的几何扫描以及屏幕中线。
 
-实际布局计算只使用边界、原生容器宽度和静态布局起点：
+实际布局计算只使用右栏边界、原生通知列表宽度与静态布局起点：当 `notification_stack_scroller` 宽度小于整屏时直接以其实际卡片宽度居中并对左边界做 `>= 0` 裁剪（兼容窄横屏）；若列表本身为整屏容器则回退为按 `content` 整体平移：
 
 ```java
-float targetLeft = (rightColumnLeft() - content.getWidth()) * 0.5f;
-content.setTranslationX(targetLeft - layoutLeft(content));
+float rightBound = rightColumnLeft();
+float translationX;
+if (stack.getWidth() > 0 && stack.getWidth() < pagerView.getWidth() * 0.9f) {
+    float targetStackLeft = Math.max(0f, (rightBound - stack.getWidth()) * 0.5f);
+    translationX = targetStackLeft - layoutLeft(stack);
+} else {
+    float targetLeft = (rightBound - content.getWidth()) * 0.5f;
+    translationX = targetLeft - layoutLeft(content);
+}
+content.setTranslationX(translationX);
 ```
 
 容器宽度、通知数据和垂直排列不变。普通关闭仍保留居中位置，避免末帧恢复原 X 带来横向跳动；只有退出适用状态或错误禁用时调用 `restore()`。

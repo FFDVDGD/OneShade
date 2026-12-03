@@ -1,5 +1,6 @@
 package io.github.ffdvdgd.oneshade;
 
+import android.app.KeyguardManager;
 import android.content.res.Configuration;
 import android.graphics.Rect;
 import android.os.Build;
@@ -10,190 +11,481 @@ import android.view.ViewGroup;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.List;
-import java.util.Map;
 
 import io.github.libxposed.api.XposedInterface;
 import io.github.libxposed.api.XposedModule;
 
+import static io.github.ffdvdgd.oneshade.SystemUiCompat.*;
+
 /** Uses the real Oplus notification and QS controllers, without copying notifications. */
 public final class DualShadeHook extends XposedModule {
-    private static final String TAG = "OPD2413DualShade";
+    private static final String TAG = "OneShade";
     private static final String PAGER = "com.oplus.systemui.separate.OplusPanelViewPagerController";
-    private static final Map<Class<?>, Map<String, Field>> FIELDS = new HashMap<>();
-    private static final Map<Class<?>, Map<String, Method>> METHODS = new HashMap<>();
+    private static final String NOTIFICATION = "com.android.systemui.shade.NotificationPanelViewController";
+    private static final String SEPARATE_QS = "com.oplus.systemui.separate.OplusSeparateQSManager";
+    private static final String[] QS_ANIMATOR_CANDIDATES = {
+            "com.oplus.systemui.plugins.qs.animator.QSPanelAnimatorManager",
+            "com.oplus.systemui.qs.animator.QSPanelAnimatorManager",
+            "com.oplus.systemui.separate.animator.QSPanelAnimatorManager"
+    };
+    private static final String[] QS_COLUMN_FALLBACK_IDS = {
+            "qs_panel_container",
+            "oplus_qs_container",
+            "separate_qs_container",
+            "quick_settings_panel",
+            "qs_container",
+            "tile_layout"
+    };
     private final List<XposedInterface.HookHandle> hooks = new ArrayList<>();
     private DualShade shade;
+    private boolean notifFlingHooked;
+    private boolean qsFlingHooked;
+    private boolean earlyDragDisabled;
 
     @Override
     public void onPackageReady(PackageReadyParam param) {
-        if (!"com.android.systemui".equals(param.getPackageName())
-                || !"OPD2413".equals(Build.MODEL)) {
+        if (!"com.android.systemui".equals(param.getPackageName())) {
             return;
         }
         try {
             ClassLoader loader = param.getClassLoader();
-            Class<?> pager = Class.forName(PAGER, false, loader);
-            Class<?> notification = Class.forName(
-                    "com.android.systemui.shade.NotificationPanelViewController", false, loader);
-            Class<?> qs = Class.forName(
-                    "com.oplus.systemui.separate.OplusSeparateQSManager", false, loader);
-            hookAllMethods(pager, "onInit", chain -> {
-                Object result = chain.proceed();
-                try {
-                    View view = (View) field(chain.getThisObject(), "mView");
-                    long version = view.getContext().getPackageManager()
-                            .getPackageInfo("com.android.systemui", 0).getLongVersionCode();
-                    shade = new DualShade(chain.getThisObject());
-                    log("Attached to SystemUI " + version);
-                } catch (Throwable error) {
-                    fail(error);
-                }
-                return result;
-            });
+            Class<?> pager = findClassOrNull(PAGER, loader);
+            Class<?> notification = findClassOrNull(NOTIFICATION, loader);
+            Class<?> qs = findClassOrNull(SEPARATE_QS, loader);
+            if (pager == null || notification == null || qs == null) {
+                log("Separate shade APIs not found on " + Build.MODEL + " (API "
+                        + Build.VERSION.SDK_INT + "); module inactive");
+                return;
+            }
+            Class<?> touch = findTouchHandlerClass(pager, loader);
+            if (touch == null) {
+                warn("TouchHandler class not found on " + Build.MODEL + "; module inactive");
+                return;
+            }
+
+            // 1. Attach after pager onInit completes.
+            List<Method> initMethods = findZeroArgMethods(pager, "onInit", true);
+            if (initMethods.isEmpty()) {
+                throw new NoSuchMethodError(pager.getName() + "#onInit()");
+            }
+            for (Method method : initMethods) {
+                boolean inherited = method.getDeclaringClass() != pager;
+                installHook(method, chain -> {
+                    Object result = chain.proceed();
+                    if (inherited && !pager.isInstance(chain.getThisObject())) return result;
+                    try {
+                        DualShade previous = shade;
+                        if (previous != null) previous.dispose();
+                        shade = new DualShade(chain.getThisObject(), notification, qs);
+                        log("Attached to SystemUI " + shade.systemUiVersion() + " on "
+                                + Build.MODEL + " (API " + Build.VERSION.SDK_INT + ")");
+                    } catch (Throwable error) {
+                        fail(error);
+                    }
+                    return result;
+                });
+            }
+
+            // 2. Native expansion progress callbacks (required).
             hookExpansion(pager, "updateQSExpandFraction", true);
             hookExpansion(pager, "updateNotifyExpandFraction", false);
-            hookNativeFling(notification, "fling", false, 3);
-            Class<?> qsAnimator = Class.forName(
-                    "com.oplus.systemui.plugins.qs.animator.QSPanelAnimatorManager", false, loader);
-            hookNativeFling(qsAnimator, "onFling", true, 1);
-            hookAllMethods(qsAnimator, "onTouchMove", chain -> {
-                if (shade != null && shade.dispatchingQs && shade.dualVisible) {
-                    try {
-                        // This is a touch target, not an animated spring output. Start the other
-                        // native collapse on the upward drag, rather than waiting for ACTION_UP.
-                        if (!(boolean) chain.getArg(2) && (float) chain.getArg(0)
-                                < (float) call(chain.getThisObject(), "getDefaultSettingEngine")) {
-                            shade.onFling(true, false);
+
+            // 3. Native notification fling (best-effort with collapse / end-motion fallback).
+            notifFlingHooked = hookNotificationFling(notification);
+            if (!notifFlingHooked) {
+                warn("NotificationPanelViewController#fling not matched; using fallback collapse sync");
+            }
+
+            // 4. Native QS animator fling + optional early upward-drag collapse sync.
+            Class<?> qsAnimator = findFirstClass(QS_ANIMATOR_CANDIDATES, loader);
+            if (qsAnimator != null) {
+                qsFlingHooked = hookQsFling(qsAnimator);
+                hookQsEarlyTouchMove(qsAnimator);
+            }
+            if (!qsFlingHooked) {
+                warn("QSPanelAnimatorManager#onFling not matched; using fallback QS collapse sync");
+            }
+
+            // 5. Gesture completion overlap-collapse suppression (+ fallback fling sync).
+            hookEndMotionEvent(pager, "notifySeparateQSEndMotionEvent", true);
+            hookEndMotionEvent(pager, "notifyNTEndMotionEvent", false);
+
+            // 6. Suppress mutual overlap-collapse only inside expansion/end-motion callbacks.
+            int notifGuardCount = hookCollapseGuard(notification, "collapseNotifPanelWithoutAnimate", false);
+            int qsGuardCount = hookCollapseGuard(qs, "collapseQSPanel", true);
+            if (notifGuardCount == 0 && qsGuardCount == 0) {
+                throw new NoSuchMethodError("Neither collapseNotifPanelWithoutAnimate nor collapseQSPanel found");
+            }
+            if (!notifFlingHooked) {
+                hookNotificationCollapseFallback(notification);
+            }
+
+            // 7. Route initial top-edge pull-down through notifications when available.
+            hookDownOnQsArea(pager);
+
+            // 8. Allow QS tile taps while notifications remain expanded.
+            hookSeparateQsHost(qs, loader);
+
+            // 9. Keep dual-shade layout synced across visibility changes (matches R8 $N suffixes).
+            hookVisibilityRefresh(notification);
+
+            // 10. Prevent pager from fading out notification panel during dual-shade.
+            hookNotificationPanelAlpha(pager);
+
+            // 11. Route post-open touches between notifications and QS (required).
+            hookTouchHandler(touch);
+
+            log("Hooks installed on " + Build.MODEL + " (API " + Build.VERSION.SDK_INT + "); API="
+                    + getApiVersion() + "; framework=" + getFrameworkVersion()
+                    + "; count=" + hooks.size());
+        } catch (Throwable error) {
+            fail(error);
+        }
+    }
+
+    private void installHook(Method method, XposedInterface.Hooker hooker) {
+        hooks.add(hook(method).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                .intercept(hooker));
+    }
+
+    private void hookExpansion(Class<?> pager, String name, boolean qs) {
+        int count = 0;
+        for (Method method : findMethods(pager, name, true)) {
+            int fractionIndex = findParamIndex(method, float.class, 0);
+            if (fractionIndex < 0) continue;
+            boolean inherited = method.getDeclaringClass() != pager;
+            installHook(method, chain -> {
+                if (inherited && !pager.isInstance(chain.getThisObject())) return chain.proceed();
+                DualShade current = shade;
+                boolean entered = current != null && current.active();
+                if (entered) current.expansionCallbackDepth++;
+                try {
+                    return chain.proceed();
+                } finally {
+                    if (entered) {
+                        current.expansionCallbackDepth--;
+                        try {
+                            current.onExpansion(qs, (float) chain.getArg(fractionIndex));
+                        } catch (Throwable error) {
+                            fail(error);
                         }
+                    }
+                }
+            });
+            count++;
+        }
+        if (count == 0) throw new NoSuchMethodError(pager.getName() + "#" + name + "(float)");
+    }
+
+    private boolean hookNotificationFling(Class<?> notification) {
+        int count = 0;
+        for (Method method : findMethods(notification, "fling", true)) {
+            int expandIndex = findNotificationFlingExpandIndex(method);
+            if (expandIndex < 0) continue;
+            boolean inherited = method.getDeclaringClass() != notification;
+            installHook(method, chain -> {
+                if (inherited && !notification.isInstance(chain.getThisObject())) {
+                    return chain.proceed();
+                }
+                if (shade != null) {
+                    try {
+                        shade.onFling(false, (boolean) chain.getArg(expandIndex));
                     } catch (Throwable error) {
                         fail(error);
                     }
                 }
                 return chain.proceed();
             });
-            XposedInterface.Hooker finishOpeningGesture = chain -> {
+            count++;
+        }
+        return count > 0;
+    }
+
+    private void hookNotificationCollapseFallback(Class<?> notification) {
+        for (Method method : findMethods(notification, "collapse", true)) {
+            boolean inherited = method.getDeclaringClass() != notification;
+            installHook(method, chain -> {
+                if (inherited && !notification.isInstance(chain.getThisObject())) {
+                    return chain.proceed();
+                }
+                DualShade current = shade;
+                if (current != null && !notifFlingHooked && current.dualVisible
+                        && !current.closing && !current.syncing && current.active()) {
+                    try {
+                        current.onFling(false, false);
+                    } catch (Throwable error) {
+                        fail(error);
+                    }
+                }
+                return chain.proceed();
+            });
+        }
+    }
+
+    private boolean hookQsFling(Class<?> qsAnimator) {
+        int count = 0;
+        for (Method method : findMethods(qsAnimator, "onFling", true)) {
+            int expandIndex = findParamIndex(method, boolean.class, 1);
+            if (expandIndex < 0) continue;
+            boolean inherited = method.getDeclaringClass() != qsAnimator;
+            installHook(method, chain -> {
+                if (inherited && !qsAnimator.isInstance(chain.getThisObject())) {
+                    return chain.proceed();
+                }
+                if (shade != null) {
+                    try {
+                        shade.onFling(true, (boolean) chain.getArg(expandIndex));
+                    } catch (Throwable error) {
+                        fail(error);
+                    }
+                }
+                return chain.proceed();
+            });
+            count++;
+        }
+        return count > 0;
+    }
+
+    private void hookQsEarlyTouchMove(Class<?> qsAnimator) {
+        Method thresholdMethod = findZeroArgReturning(qsAnimator, "getDefaultSettingEngine",
+                float.class, Float.class);
+        if (thresholdMethod == null) {
+            warn("QSPanelAnimatorManager#getDefaultSettingEngine not found; early upward-drag sync disabled");
+            return;
+        }
+        int count = 0;
+        for (Method method : findMethods(qsAnimator, "onTouchMove", true)) {
+            int[] indices = findEarlyTouchMoveIndices(method);
+            if (indices == null) continue;
+            int targetIndex = indices[0];
+            int flagIndex = indices[1];
+            boolean inherited = method.getDeclaringClass() != qsAnimator;
+            installHook(method, chain -> {
+                if (inherited && !qsAnimator.isInstance(chain.getThisObject())) {
+                    return chain.proceed();
+                }
+                DualShade current = shade;
+                if (!earlyDragDisabled && current != null && current.dispatchingQs
+                        && current.dualVisible) {
+                    try {
+                        // This is a touch target, not an animated spring output. Start the other
+                        // native collapse on the upward drag, rather than waiting for ACTION_UP.
+                        Object threshold = thresholdMethod.invoke(chain.getThisObject());
+                        if (threshold instanceof Number
+                                && !(boolean) chain.getArg(flagIndex)
+                                && (float) chain.getArg(targetIndex) < ((Number) threshold).floatValue()) {
+                            current.onFling(true, false);
+                        }
+                    } catch (Throwable error) {
+                        earlyDragDisabled = true;
+                        warn("Disabling early upward-drag sync after error: " + error);
+                    }
+                }
+                return chain.proceed();
+            });
+            count++;
+        }
+        if (count == 0) {
+            warn("QSPanelAnimatorManager#onTouchMove not matched; early upward-drag sync disabled");
+        }
+    }
+
+    private void hookEndMotionEvent(Class<?> pager, String name, boolean qs) {
+        int count = 0;
+        for (Method method : findMethods(pager, name, true)) {
+            int expandIndex = findParamIndex(method, boolean.class, 1);
+            if (expandIndex < 0) continue;
+            boolean inherited = method.getDeclaringClass() != pager;
+            installHook(method, chain -> {
+                if (inherited && !pager.isInstance(chain.getThisObject())) return chain.proceed();
                 // Gesture completion contains a second, independent overlap-collapse policy.
                 DualShade current = shade;
-                boolean entered = current != null && current.active() && (boolean) chain.getArg(1);
+                boolean expand = (boolean) chain.getArg(expandIndex);
+                boolean active = current != null && current.active();
+                boolean entered = active && expand;
                 if (entered) current.expansionCallbackDepth++;
                 try {
+                    if (active && !expand && (qs ? !qsFlingHooked : !notifFlingHooked)) {
+                        try {
+                            current.onFling(qs, false);
+                        } catch (Throwable error) {
+                            fail(error);
+                        }
+                    }
                     return chain.proceed();
                 } finally {
                     if (entered) current.expansionCallbackDepth--;
                 }
-            };
-            hookAllMethods(pager, "notifySeparateQSEndMotionEvent", finishOpeningGesture);
-            hookAllMethods(pager, "notifyNTEndMotionEvent", finishOpeningGesture);
-            XposedInterface.Hooker preventOverlapCollapse = chain -> {
-                if (shade != null && shade.active() && shade.expansionCallbackDepth > 0) return null;
+            });
+            count++;
+        }
+        if (count == 0) {
+            warn(pager.getName() + "#" + name + " not matched");
+        }
+    }
+
+    private int hookCollapseGuard(Class<?> owner, String name, boolean qs) {
+        int count = 0;
+        for (Method method : findMethods(owner, name, true)) {
+            boolean inherited = method.getDeclaringClass() != owner;
+            Object suppressedReturn = defaultReturnValue(method.getReturnType());
+            installHook(method, chain -> {
+                if (inherited && !owner.isInstance(chain.getThisObject())) return chain.proceed();
+                DualShade current = shade;
+                if (current != null && current.active()) {
+                    if (current.expansionCallbackDepth > 0) return suppressedReturn;
+                    if (qs && !qsFlingHooked && current.dualVisible
+                            && !current.closing && !current.syncing) {
+                        try {
+                            current.onFling(true, false);
+                        } catch (Throwable error) {
+                            fail(error);
+                        }
+                    }
+                }
                 return chain.proceed();
-            };
-            hookAllMethods(notification, "collapseNotifPanelWithoutAnimate", preventOverlapCollapse);
-            hookAllMethods(qs, "collapseQSPanel", preventOverlapCollapse);
-            hookAllMethods(pager, "getDownOnQsArea", chain -> {
+            });
+            count++;
+        }
+        if (count == 0) {
+            warn(owner.getName() + "#" + name + " not matched");
+        }
+        return count;
+    }
+
+    private void hookDownOnQsArea(Class<?> pager) {
+        int count = 0;
+        for (Method method : findMethods(pager, "getDownOnQsArea", true)) {
+            Class<?> ret = method.getReturnType();
+            if (ret != boolean.class && ret != Boolean.class) continue;
+            boolean inherited = method.getDeclaringClass() != pager;
+            installHook(method, chain -> {
+                if (inherited && !pager.isInstance(chain.getThisObject())) return chain.proceed();
                 // Open either side through notifications; start QS's own native animation alongside it.
                 // New gestures in an already open shade are routed directly to their pane below.
                 return shade != null && shade.active() ? false : chain.proceed();
             });
-            Class<?> qsHost = Class.forName(qs.getName() + "$SeparateQSHost", false, loader);
-            hookAllMethods(qsHost, "getNtIsFullCollapsed", chain -> {
+            count++;
+        }
+        if (count == 0) {
+            warn(pager.getName() + "#getDownOnQsArea not matched");
+        }
+    }
+
+    private void hookSeparateQsHost(Class<?> qs, ClassLoader loader) {
+        List<Method> targets = findSeparateQsHostMethods(qs, loader);
+        if (targets.isEmpty()) {
+            warn("SeparateQSHost#getNtIsFullCollapsed not found; QS tile tap exemption unavailable");
+            return;
+        }
+        for (Method method : targets) {
+            installHook(method, chain -> {
                 // QS otherwise intercepts every tile tap when notifications are expanded.
-                if (shade != null && shade.dispatchingQs && shade.active() && shade.dualVisible) return true;
+                DualShade current = shade;
+                if (current != null && current.dispatchingQs && current.dualVisible
+                        && current.active()) {
+                    return true;
+                }
                 return chain.proceed();
             });
-            hookAllMethods(notification, "updateVisibility$9", chain -> {
+        }
+    }
+
+    private void hookVisibilityRefresh(Class<?> notification) {
+        List<Method> targets = findZeroArgMethods(notification, "updateVisibility", true);
+        if (targets.isEmpty()) {
+            targets = findMethods(notification, "updateVisibility", true);
+        }
+        if (targets.isEmpty()) {
+            warn(notification.getName() + "#updateVisibility not matched");
+            return;
+        }
+        for (Method method : targets) {
+            boolean inherited = method.getDeclaringClass() != notification;
+            installHook(method, chain -> {
                 Object result = chain.proceed();
-                if (shade != null) shade.refreshSafely();
+                if ((!inherited || notification.isInstance(chain.getThisObject())) && shade != null) {
+                    shade.refreshSafely();
+                }
                 return result;
             });
-            hookAllMethods(pager, "updateNotificationPanelAlpha", chain -> {
-                if (shade != null && shade.active() && shade.dualVisible) {
+        }
+    }
+
+    private void hookNotificationPanelAlpha(Class<?> pager) {
+        int count = 0;
+        for (Method method : findMethods(pager, "updateNotificationPanelAlpha", true)) {
+            int alphaIndex = findParamIndex(method, float.class, 1);
+            if (alphaIndex < 0) continue;
+            boolean inherited = method.getDeclaringClass() != pager;
+            installHook(method, chain -> {
+                if (inherited && !pager.isInstance(chain.getThisObject())) return chain.proceed();
+                DualShade current = shade;
+                if (current != null && current.dualVisible && current.active()) {
                     Object[] args = chain.getArgs().toArray();
-                    args[1] = 1f;
+                    args[alphaIndex] = 1f;
                     return chain.proceed(args);
                 }
                 return chain.proceed();
             });
-            Class<?> touch = Class.forName(PAGER + "$TouchHandler", false, loader);
-            hookAllMethods(touch, "onInterceptTouchEvent", chain -> {
-                // Both native page roots cover the screen, even where they draw nothing.
-                // Let our touch handler choose the pane instead of the topmost page root.
-                if (shade != null) {
+            count++;
+        }
+        if (count == 0) {
+            warn(pager.getName() + "#updateNotificationPanelAlpha not matched");
+        }
+    }
+
+    private void hookTouchHandler(Class<?> touch) {
+        Method intercept = findTouchMethod(touch, "onInterceptTouchEvent");
+        Method onTouch = findTouchMethod(touch, "onTouchEvent");
+        if (intercept == null || onTouch == null) {
+            throw new NoSuchMethodError(touch.getName() + " touch handler methods missing");
+        }
+        boolean interceptInherited = intercept.getDeclaringClass() != touch;
+        installHook(intercept, chain -> {
+            if (interceptInherited && !touch.isInstance(chain.getThisObject())) {
+                return chain.proceed();
+            }
+            // Both native page roots cover the screen, even where they draw nothing.
+            // Let our touch handler choose the pane instead of the topmost page root.
+            DualShade current = shade;
+            if (current != null) {
+                try {
                     if (((MotionEvent) chain.getArg(0)).getActionMasked() == MotionEvent.ACTION_DOWN) {
                         // Finish the opening gesture natively before routing new gestures.
-                        shade.routingTouch = shade.active() && shade.dualVisible;
+                        current.routingTouch = current.dualVisible && current.active();
                     }
-                    if (shade.routingTouch && shade.active()) return true;
-                }
-                return chain.proceed();
-            });
-            hookAllMethods(touch, "onTouchEvent", chain -> {
-                if (shade == null || !shade.routingTouch || !shade.active()) return chain.proceed();
-                MotionEvent event = (MotionEvent) chain.getArg(0);
-                DualShade current = shade;
-                try {
-                    return current.dispatch(event);
-                } catch (Throwable error) {
-                    fail(error);
-                } finally {
-                    if (event.getActionMasked() == MotionEvent.ACTION_UP
-                            || event.getActionMasked() == MotionEvent.ACTION_CANCEL) {
-                        current.routingTouch = false;
-                    }
-                }
-                return chain.proceed();
-            });
-            log("Hooks installed; API=" + getApiVersion() + "; framework=" + getFrameworkVersion());
-        } catch (Throwable error) {
-            fail(error);
-        }
-    }
-
-    private void hookAllMethods(Class<?> type, String name, XposedInterface.Hooker hooker) {
-        int count = 0;
-        for (Method method : type.getDeclaredMethods()) {
-            if (method.getName().equals(name)) {
-                hooks.add(hook(method).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
-                        .intercept(hooker));
-                count++;
-            }
-        }
-        if (count == 0) throw new NoSuchMethodError(type.getName() + "#" + name);
-    }
-
-    private void hookNativeFling(Class<?> type, String name, boolean qs, int expandArgument) {
-        hookAllMethods(type, name, chain -> {
-            if (shade != null) {
-                try {
-                    shade.onFling(qs, (boolean) chain.getArg(expandArgument));
+                    if (current.routingTouch && current.active()) return true;
                 } catch (Throwable error) {
                     fail(error);
                 }
             }
             return chain.proceed();
         });
-    }
-
-    private void hookExpansion(Class<?> pager, String name, boolean qs) {
-        hookAllMethods(pager, name, chain -> {
-            DualShade current = shade;
-            boolean entered = current != null && current.active();
-            if (entered) current.expansionCallbackDepth++;
-            try {
+        boolean onTouchInherited = onTouch.getDeclaringClass() != touch;
+        installHook(onTouch, chain -> {
+            if (onTouchInherited && !touch.isInstance(chain.getThisObject())) {
                 return chain.proceed();
+            }
+            DualShade current = shade;
+            if (current == null || !current.routingTouch || !current.active()) {
+                return chain.proceed();
+            }
+            MotionEvent event = (MotionEvent) chain.getArg(0);
+            try {
+                return current.dispatch(event);
+            } catch (Throwable error) {
+                fail(error);
             } finally {
-                if (entered) {
-                    current.expansionCallbackDepth--;
-                    try {
-                        current.onExpansion(qs, (float) chain.getArg(0));
-                    } catch (Throwable error) {
-                        fail(error);
-                    }
+                int action = event.getActionMasked();
+                if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                    current.routingTouch = false;
                 }
             }
+            return chain.proceed();
         });
     }
 
@@ -204,78 +496,28 @@ public final class DualShadeHook extends XposedModule {
         for (XposedInterface.HookHandle handle : hooks) handle.unhook();
         hooks.clear();
         if (current != null) {
-            current.disabled = true;
-            current.restore();
+            current.dispose();
         }
-    }
-
-    private static Object field(Object object, String name) {
-        Map<String, Field> fields = FIELDS.computeIfAbsent(object.getClass(), type -> new HashMap<>());
-        Field field = fields.get(name);
-        try {
-            if (field == null) {
-                for (Class<?> type = object.getClass(); type != null; type = type.getSuperclass()) {
-                    try {
-                        field = type.getDeclaredField(name);
-                        field.setAccessible(true);
-                        fields.put(name, field);
-                        break;
-                    } catch (NoSuchFieldException ignored) {
-                        // Private fields may belong to a superclass.
-                    }
-                }
-                if (field == null) throw new NoSuchFieldException(object.getClass().getName() + "#" + name);
-            }
-            return field.get(object);
-        } catch (ReflectiveOperationException error) {
-            throw new IllegalStateException("Cannot read " + name, error);
-        }
-    }
-
-    private static Object call(Object object, String name, Object... args) {
-        Map<String, Method> methods = METHODS.computeIfAbsent(object.getClass(), type -> new HashMap<>());
-        Method method = methods.get(name);
-        try {
-            if (method == null) {
-                for (Class<?> type = object.getClass(); type != null && method == null; type = type.getSuperclass()) {
-                    for (Method candidate : type.getDeclaredMethods()) {
-                        if (!candidate.getName().equals(name) || candidate.getParameterCount() != args.length) continue;
-                        Class<?>[] types = candidate.getParameterTypes();
-                        boolean matches = true;
-                        for (int i = 0; i < types.length; i++) {
-                            if (!(args[i] == null && !types[i].isPrimitive()
-                                    || types[i].isInstance(args[i])
-                                    || types[i] == boolean.class && args[i] instanceof Boolean
-                                    || types[i] == float.class && args[i] instanceof Float)) {
-                                matches = false;
-                                break;
-                            }
-                        }
-                        if (matches) {
-                            method = candidate;
-                            method.setAccessible(true);
-                            methods.put(name, method);
-                            break;
-                        }
-                    }
-                }
-                if (method == null) throw new NoSuchMethodException(object.getClass().getName() + "#" + name);
-            }
-            return method.invoke(object, args);
-        } catch (ReflectiveOperationException error) {
-            throw new IllegalStateException("Cannot call " + name, error);
-        }
-    }
-
-    private static View findView(View root, String name) {
-        if (root == null) return null;
-        int id = root.getResources().getIdentifier(name, "id", "com.android.systemui");
-        return root.findViewById(id);
     }
 
     private void log(String message) {
         Log.i(TAG, message);
         log(Log.INFO, TAG, message);
+    }
+
+    private void warn(String message) {
+        Log.w(TAG, message);
+        log(Log.WARN, TAG, message);
+    }
+
+    private static final class SeparateStateBinding {
+        final Field field;
+        final Method getter;
+
+        SeparateStateBinding(Field field, Method getter) {
+            this.field = field;
+            this.getter = getter;
+        }
     }
 
     private final class DualShade {
@@ -285,10 +527,35 @@ public final class DualShadeHook extends XposedModule {
         private final View notificationView;
         private final View content;
         private final View stack;
-        private View duplicateIcons;
         private final View pagerView;
         private final Class<?> notificationRow;
         private final float originalTranslation;
+        private final View.OnLayoutChangeListener layoutListener;
+
+        // Cached reflection handles resolved once per SystemUI pager instance.
+        private final Field qsPanelViewField;
+        private final Method qsPanelViewGetter;
+        private final Object qsPanelViewOwner;
+        private final Method keyguardVisibleMethod;
+        private final Object keyguardVisibleOwner;
+        private final Field barStateField;
+        private final KeyguardManager keyguardManager;
+        private final Field separateStateField;
+        private Method separateStateGetter;
+        private Method separateStateValueMethod;
+        private final Field instantExpandingField;
+        private final Method instantExpandingMethod;
+        private final Method expandNotificationMethod;
+        private final Method collapseNotificationMethod;
+        private final Method collapseNotifWithoutAnimMethod;
+        private final Method expandQsMethod;
+        private final Method collapseQsMethod;
+        private final Method qsDispatchTouchMethod;
+        private final Method getChildAtPositionMethod;
+        private final Method transitionAlphaMethod;
+
+        private View duplicateIcons;
+        private boolean duplicateIconsAttached;
         private float originalIconsAlpha;
         private int leader; // 0: closed, 1: notifications, 2: QS
         private int expansionCallbackDepth;
@@ -301,33 +568,350 @@ public final class DualShadeHook extends XposedModule {
         private boolean routingTouch;
         private boolean dispatchingQs;
         private boolean disabled;
+        private boolean loggedMissingRightColumn;
 
-        DualShade(Object controller) {
+        DualShade(Object controller, Class<?> notificationClass, Class<?> qsClass) {
             this.controller = controller;
-            notificationController = field(controller, "notificationPanelViewController");
-            qsManager = field(controller, "separateQSManager");
-            notificationView = (View) field(controller, "notificationPanelView");
-            pagerView = (View) field(controller, "mView");
-            content = findView(notificationView, "notification_container_parent");
-            stack = findView(notificationView, "notification_stack_scroller");
-            try {
-                notificationRow = Class.forName(
-                    "com.android.systemui.statusbar.notification.row.ExpandableNotificationRow",
-                    false, notificationView.getClass().getClassLoader());
-            } catch (ClassNotFoundException error) {
-                throw new IllegalStateException("Notification row class missing", error);
+            pagerView = resolvePagerView(controller);
+            notificationController = findFieldValueByNameOrType(controller, notificationClass,
+                    "notificationPanelViewController", "mNotificationPanelViewController");
+            qsManager = findFieldValueByNameOrType(controller, qsClass,
+                    "separateQSManager", "mSeparateQSManager");
+            if (pagerView == null || notificationController == null || qsManager == null) {
+                throw new IllegalStateException("Core SystemUI controllers missing");
             }
-            if (content == null || stack == null) throw new IllegalStateException("Notification views missing");
+
+            notificationView = resolveNotificationView(controller, notificationController);
+            if (notificationView == null) {
+                throw new IllegalStateException("NotificationPanelView missing");
+            }
+            stack = findView(notificationView, "notification_stack_scroller");
+            View resolvedContent = findView(notificationView, "notification_container_parent");
+            if (resolvedContent == null && stack != null
+                    && stack.getParent() instanceof View && stack.getParent() != notificationView) {
+                resolvedContent = (View) stack.getParent();
+                warn("notification_container_parent missing; using stack parent view");
+            }
+            content = resolvedContent;
+            if (content == null || stack == null) {
+                throw new IllegalStateException("Notification views missing");
+            }
+            notificationRow = findClassOrNull(
+                    "com.android.systemui.statusbar.notification.row.ExpandableNotificationRow",
+                    notificationView.getClass().getClassLoader());
+
+            // Resolve qsPanelView accessor dynamically (the view may be inflated after onInit).
+            Field qsField = findFieldByNames(controller.getClass(),
+                    "qsPanelView", "mQsPanelView", "qsView", "mQsView");
+            Method qsGetter = null;
+            Object qsOwner = controller;
+            if (qsField == null) {
+                qsGetter = findZeroArgReturning(controller.getClass(), "getQsPanelView", View.class);
+                if (qsGetter == null) {
+                    qsGetter = findZeroArgReturning(controller.getClass(), "getQSPanelView", View.class);
+                }
+            }
+            if (qsField == null && qsGetter == null) {
+                qsOwner = qsManager;
+                qsField = findFieldByNames(qsManager.getClass(),
+                        "qsPanelView", "mQsPanelView", "mView");
+                if (qsField == null) {
+                    qsGetter = findZeroArgReturning(qsManager.getClass(), "getQsPanelView", View.class);
+                }
+            }
+            qsPanelViewField = qsField;
+            qsPanelViewGetter = qsGetter;
+            qsPanelViewOwner = qsOwner;
+
+            // Resolve keyguard visibility detector with multi-tier fallback.
+            Method kgMethod = findZeroArgReturning(controller.getClass(), "isKeyguardVisible",
+                    boolean.class, Boolean.class);
+            Object kgOwner = controller;
+            Field barField = null;
+            KeyguardManager kgManager = null;
+            if (kgMethod == null) {
+                kgMethod = findZeroArgReturning(notificationController.getClass(), "isKeyguardShowing",
+                        boolean.class, Boolean.class);
+                if (kgMethod == null) {
+                    kgMethod = findZeroArgReturning(notificationController.getClass(), "isOnKeyguard",
+                            boolean.class, Boolean.class);
+                }
+                if (kgMethod != null) {
+                    kgOwner = notificationController;
+                    warn("isKeyguardVisible not found on pager; using " + kgMethod.getName());
+                } else {
+                    barField = findFieldByNames(notificationController.getClass(), "mBarState");
+                    if (barField != null && barField.getType() == int.class) {
+                        warn("isKeyguardVisible not found; falling back to mBarState");
+                    } else {
+                        barField = null;
+                        kgManager = pagerView.getContext().getSystemService(KeyguardManager.class);
+                        warn("isKeyguardVisible not found; falling back to KeyguardManager");
+                    }
+                }
+            }
+            keyguardVisibleMethod = kgMethod;
+            keyguardVisibleOwner = kgOwner;
+            barStateField = barField;
+            keyguardManager = kgManager;
+
+            // Resolve separate-mode state detector (supports both eager and post-onInit fields).
+            SeparateStateBinding separateState = resolveSeparateModeAccessor(controller);
+            if (separateState == null) {
+                throw new IllegalStateException("Separate notification/QS state accessor missing");
+            }
+            separateStateField = separateState.field;
+            separateStateGetter = separateState.getter;
+
+            // Optional instant-expanding guard.
+            Field instField = findFieldByNames(notificationController.getClass(), "mInstantExpanding");
+            instantExpandingField = (instField != null && instField.getType() == boolean.class)
+                    ? instField : null;
+            instantExpandingMethod = (instantExpandingField == null)
+                    ? findZeroArgReturning(notificationController.getClass(), "isInstantExpanding",
+                            boolean.class, Boolean.class)
+                    : null;
+
+            // Resolve expand / collapse / dispatch methods dynamically across R8 / ColorOS versions.
+            expandNotificationMethod = resolveExpandMethod(notificationController.getClass(), "expand");
+            collapseNotificationMethod = resolveCollapseNotificationMethod(notificationController.getClass());
+            collapseNotifWithoutAnimMethod = resolveCollapseNotifWithoutAnim(notificationController.getClass());
+            expandQsMethod = resolveExpandMethod(qsManager.getClass(), "expandQSPanel");
+            collapseQsMethod = resolveCollapseQsMethod(qsManager.getClass());
+            if (expandNotificationMethod == null || collapseNotificationMethod == null
+                    || expandQsMethod == null || collapseQsMethod == null) {
+                throw new IllegalStateException("Native expand/collapse entrypoints missing");
+            }
+            qsDispatchTouchMethod = findTouchMethod(qsManager.getClass(), "dispatchTouchEvent");
+            getChildAtPositionMethod = resolveGetChildAtPositionMethod(stack.getClass());
+            transitionAlphaMethod = findTransitionAlphaMethod(View.class);
+
             originalTranslation = content.getTranslationX();
-            content.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> refreshSafely());
+            layoutListener = (v, l, t, r, b, ol, ot, or, ob) -> refreshSafely();
+            content.addOnLayoutChangeListener(layoutListener);
+        }
+
+        private View resolvePagerView(Object pagerController) {
+            Field mView = findFieldByNames(pagerController.getClass(), "mView");
+            if (mView != null) {
+                Object v = readField(mView, pagerController);
+                if (v instanceof View) return (View) v;
+            }
+            Method getView = findZeroArgReturning(pagerController.getClass(), "getView", View.class);
+            if (getView != null) {
+                Object v = invokeMethod(getView, pagerController);
+                if (v instanceof View) return (View) v;
+            }
+            return null;
+        }
+
+        private View resolveNotificationView(Object pagerController, Object notifCtrl) {
+            Field f = findFieldByNames(pagerController.getClass(),
+                    "notificationPanelView", "mNotificationPanelView");
+            if (f != null) {
+                Object v = readField(f, pagerController);
+                if (v instanceof View) return (View) v;
+            }
+            Field mView = findFieldByNames(notifCtrl.getClass(), "mView");
+            if (mView != null) {
+                Object v = readField(mView, notifCtrl);
+                if (v instanceof View) return (View) v;
+            }
+            return null;
+        }
+
+        private SeparateStateBinding resolveSeparateModeAccessor(Object pagerController) {
+            String[] getterNames = {
+                    "getEnableSeparateNotificationAndQS",
+                    "isEnableSeparateNotificationAndQS"
+            };
+            Field named = findFieldByNames(pagerController.getClass(),
+                    "separateNotificationAndQSState", "mSeparateNotificationAndQSState");
+            if (named != null) {
+                Object holder = readField(named, pagerController);
+                Method getter = holder != null
+                        ? findFirstZeroArg(holder.getClass(), getterNames)
+                        : findFirstZeroArg(named.getType(), getterNames);
+                if (getter != null || holder == null) {
+                    return new SeparateStateBinding(named, getter);
+                }
+            }
+            for (Class<?> current = pagerController.getClass();
+                    current != null && !isFrameworkBase(current);
+                    current = current.getSuperclass()) {
+                for (Field field : current.getDeclaredFields()) {
+                    if (Modifier.isStatic(field.getModifiers()) || field.getType().isPrimitive()) {
+                        continue;
+                    }
+                    field.setAccessible(true);
+                    Object holder = readField(field, pagerController);
+                    Method getter = holder != null
+                            ? findFirstZeroArg(holder.getClass(), getterNames)
+                            : findFirstZeroArg(field.getType(), getterNames);
+                    if (getter != null) return new SeparateStateBinding(field, getter);
+                }
+            }
+            Method direct = findFirstZeroArg(pagerController.getClass(), getterNames);
+            if (direct != null) return new SeparateStateBinding(null, direct);
+            return null;
+        }
+
+        private Method findFirstZeroArg(Class<?> type, String... baseNames) {
+            if (type == null || type.isPrimitive() || isFrameworkBase(type)) return null;
+            for (String base : baseNames) {
+                Method m = findZeroArgReturning(type, base);
+                if (m != null) return m;
+            }
+            return null;
+        }
+
+        private Method resolveCollapseNotifWithoutAnim(Class<?> type) {
+            Method m = findZeroArgReturning(type, "collapseNotifPanelWithoutAnimate");
+            if (m != null) return m;
+            return findZeroArgReturning(type, "instantCollapse");
+        }
+
+        String systemUiVersion() {
+            try {
+                return String.valueOf(pagerView.getContext().getPackageManager()
+                        .getPackageInfo("com.android.systemui", 0).getLongVersionCode());
+            } catch (Throwable ignored) {
+                return "unknown";
+            }
+        }
+
+        View getQsPanelView() {
+            Object v = null;
+            if (qsPanelViewField != null) {
+                v = readField(qsPanelViewField, qsPanelViewOwner);
+            } else if (qsPanelViewGetter != null) {
+                v = invokeMethod(qsPanelViewGetter, qsPanelViewOwner);
+            }
+            return v instanceof View ? (View) v : null;
+        }
+
+        boolean isKeyguardVisible() {
+            if (keyguardVisibleMethod != null) {
+                return Boolean.TRUE.equals(invokeMethod(keyguardVisibleMethod, keyguardVisibleOwner));
+            }
+            if (barStateField != null) {
+                return ((Integer) readField(barStateField, notificationController)) != 0;
+            }
+            return keyguardManager != null && keyguardManager.isKeyguardLocked();
+        }
+
+        boolean isSeparateModeEnabled() {
+            Object holder = separateStateField != null
+                    ? readField(separateStateField, controller)
+                    : controller;
+            if (holder == null) return false;
+            Method getter = separateStateGetter;
+            if (getter == null || !getter.getDeclaringClass().isInstance(holder)) {
+                getter = findFirstZeroArg(holder.getClass(),
+                        "getEnableSeparateNotificationAndQS",
+                        "isEnableSeparateNotificationAndQS");
+                if (getter == null) {
+                    throw new IllegalStateException("Separate mode getter missing on "
+                            + holder.getClass().getName());
+                }
+                separateStateGetter = getter;
+            }
+            Object state = invokeMethod(getter, holder);
+            if (state instanceof Boolean) return (Boolean) state;
+            if (state == null) return false;
+            Method getValue = separateStateValueMethod;
+            if (getValue == null || !getValue.getDeclaringClass().isInstance(state)) {
+                getValue = findZeroArgReturning(state.getClass(), "getValue");
+                if (getValue == null) {
+                    throw new IllegalStateException("Cannot read separate mode value from "
+                            + state.getClass().getName());
+                }
+                separateStateValueMethod = getValue;
+            }
+            return Boolean.TRUE.equals(invokeMethod(getValue, state));
+        }
+
+        boolean isInstantExpanding() {
+            if (instantExpandingField != null) {
+                return Boolean.TRUE.equals(readField(instantExpandingField, notificationController));
+            }
+            if (instantExpandingMethod != null) {
+                return Boolean.TRUE.equals(invokeMethod(instantExpandingMethod, notificationController));
+            }
+            return false;
+        }
+
+        void expandNotification() {
+            invokeExpand(expandNotificationMethod, notificationController);
+        }
+
+        void collapseNotification() {
+            Class<?>[] params = collapseNotificationMethod.getParameterTypes();
+            if (params.length == 3) {
+                Object[] args = packPermutedArgs(collapseNotificationMethod,
+                        new Class<?>[]{boolean.class, float.class, String.class},
+                        new Object[]{false, 1f, "dual shade native sync"});
+                invokeMethod(collapseNotificationMethod, notificationController, args);
+            } else if (params.length == 2) {
+                Object[] args = packPermutedArgs(collapseNotificationMethod,
+                        new Class<?>[]{boolean.class, float.class},
+                        new Object[]{false, 1f});
+                invokeMethod(collapseNotificationMethod, notificationController, args);
+            } else {
+                invokeMethod(collapseNotificationMethod, notificationController, false);
+            }
+        }
+
+        void collapseNotificationWithoutAnimate() {
+            if (collapseNotifWithoutAnimMethod != null) {
+                invokeMethod(collapseNotifWithoutAnimMethod, notificationController);
+            } else {
+                collapseNotification();
+            }
+        }
+
+        void expandQsPanel() {
+            invokeExpand(expandQsMethod, qsManager);
+        }
+
+        void collapseQsPanel(boolean animate) {
+            Object[] args = packCollapseQsArgs(collapseQsMethod, animate);
+            invokeMethod(collapseQsMethod, qsManager, args);
+        }
+
+        private void invokeExpand(Method method, Object target) {
+            Class<?>[] params = method.getParameterTypes();
+            if (params.length == 0) {
+                invokeMethod(method, target);
+            } else if (params.length == 1) {
+                invokeMethod(method, target, true);
+            } else {
+                Object[] args = packPermutedArgs(method,
+                        new Class<?>[]{boolean.class, Object.class},
+                        new Object[]{true, null});
+                invokeMethod(method, target, args);
+            }
+        }
+
+        private void resetTransitionAlpha(View view) {
+            if (transitionAlphaMethod != null) {
+                invokeMethod(transitionAlphaMethod, view, 1f);
+            } else {
+                view.setAlpha(1f);
+            }
         }
 
         boolean active() {
-            return !disabled
-                    && pagerView.getResources().getConfiguration().orientation == Configuration.ORIENTATION_LANDSCAPE
-                    && !(boolean) call(controller, "isKeyguardVisible$1")
-                    && (boolean) call(call(field(controller, "separateNotificationAndQSState"),
-                            "getEnableSeparateNotificationAndQS"), "getValue");
+            if (disabled) return false;
+            try {
+                return pagerView.getResources().getConfiguration().orientation
+                        == Configuration.ORIENTATION_LANDSCAPE
+                        && !isKeyguardVisible()
+                        && isSeparateModeEnabled();
+            } catch (Throwable error) {
+                fail(error);
+                return false;
+            }
         }
 
         void onExpansion(boolean qs, float fraction) {
@@ -335,7 +919,7 @@ public final class DualShadeHook extends XposedModule {
             else notifyFraction = fraction;
             if (syncing || !active()) return;
             // Native expand emits a zero-height update before its global-layout fling.
-            if (!qs && fraction <= 0f && (boolean) field(notificationController, "mInstantExpanding")) return;
+            if (!qs && fraction <= 0f && isInstantExpanding()) return;
             if (fraction > 0f && !dualVisible) onFling(qs, true);
             if (dualVisible && notifyFraction <= 0f && qsFraction <= 0f) {
                 dualVisible = false;
@@ -356,11 +940,11 @@ public final class DualShadeHook extends XposedModule {
             syncing = true;
             try {
                 if (qs) {
-                    if (expand) call(notificationController, "expand", true);
-                    else call(notificationController, "collapse", false, 1f, "dual shade native sync");
+                    if (expand) expandNotification();
+                    else collapseNotification();
                 } else {
-                    if (expand) call(qsManager, "expandQSPanel", true);
-                    else call(qsManager, "collapseQSPanel", true, true, false, null);
+                    if (expand) expandQsPanel();
+                    else collapseQsPanel(true);
                 }
                 log("Native " + (expand ? "expand" : "collapse") + "; leader=" + leader);
             } finally {
@@ -378,6 +962,7 @@ public final class DualShadeHook extends XposedModule {
 
         void refresh() {
             if (!active()) {
+                if (disabled) return;
                 boolean wasDualVisible = dualVisible;
                 int previousLeader = leader;
                 restore();
@@ -385,32 +970,51 @@ public final class DualShadeHook extends XposedModule {
                 closing = false;
                 leader = 0;
                 if (wasDualVisible) {
-                    if (previousLeader == 2 && !(boolean) call(controller, "isKeyguardVisible$1")) {
-                        call(notificationController, "collapseNotifPanelWithoutAnimate");
+                    if (previousLeader == 2 && !isKeyguardVisible()) {
+                        collapseNotificationWithoutAnimate();
                     } else {
-                        call(qsManager, "collapseQSPanel", false, true, false, null);
+                        collapseQsPanel(false);
                     }
                 }
                 return;
             }
             if (dualVisible) {
                 notificationView.setVisibility(View.VISIBLE);
-                call(notificationView, "setTransitionAlpha", 1f);
+                resetTransitionAlpha(notificationView);
                 notificationView.setTranslationX(0f);
-                View qs = (View) field(controller, "qsPanelView");
+                View qs = getQsPanelView();
                 if (qs != null) {
-                    call(qs, "setTransitionAlpha", 1f);
+                    resetTransitionAlpha(qs);
                     qs.setTranslationX(0f);
                 }
             }
-            // Center the native-width cards in the space before the first painted QS column.
-            float targetLeft = (rightColumnLeft() - content.getWidth()) * 0.5f;
-            content.setTranslationX(targetLeft - layoutLeft(content));
+            // Center the native-width notification cards in [0, rightColumnLeft()].
+            // Clamp to >= 0 only when stack is narrower than the pager (card-width column),
+            // so full-width containers (whose cards are centered inside them) can shift left.
+            float rightBound = rightColumnLeft();
+            float translationX;
+            if (stack.getWidth() > 0 && stack.getWidth() < pagerView.getWidth() * 0.9f) {
+                float targetStackLeft = Math.max(0f, (rightBound - stack.getWidth()) * 0.5f);
+                translationX = targetStackLeft - layoutLeft(stack);
+            } else {
+                float targetLeft = (rightBound - content.getWidth()) * 0.5f;
+                translationX = targetLeft - layoutLeft(content);
+            }
+            content.setTranslationX(translationX);
             // The simple header is inflated after the pager's onInit; scope to it, not keyguard/QS.
+            if (duplicateIcons != null) {
+                if (duplicateIcons.isAttachedToWindow()) {
+                    duplicateIconsAttached = true;
+                } else if (duplicateIconsAttached) {
+                    duplicateIcons = null;
+                    duplicateIconsAttached = false;
+                }
+            }
             if (duplicateIcons == null) {
                 duplicateIcons = findView(findView(notificationView, "simple_qs_footer"),
                         "quick_qs_status_icons");
                 if (duplicateIcons != null) {
+                    duplicateIconsAttached = duplicateIcons.isAttachedToWindow();
                     originalIconsAlpha = duplicateIcons.getAlpha();
                     log("Left status icons attached");
                 }
@@ -419,31 +1023,128 @@ public final class DualShadeHook extends XposedModule {
         }
 
         float rightColumnLeft() {
-            View column = findView((View) field(controller, "qsPanelView"), "personal_tiles_container");
-            if (column == null || column.getWidth() == 0) return pagerView.getWidth();
-            return layoutLeft(column) + column.getPaddingLeft();
+            View qs = getQsPanelView();
+            int pagerWidth = pagerView.getWidth();
+            if (qs == null || pagerWidth <= 0) return pagerWidth;
+
+            View column = findView(qs, "personal_tiles_container");
+            if (column != null && column.getWidth() > 0) {
+                return layoutLeft(column) + column.getPaddingLeft();
+            }
+            for (String fallbackId : QS_COLUMN_FALLBACK_IDS) {
+                View candidate = findView(qs, fallbackId);
+                if (candidate != null && candidate.getWidth() > 0
+                        && candidate.getWidth() < pagerWidth) {
+                    return layoutLeft(candidate) + candidate.getPaddingLeft();
+                }
+            }
+            float detected = detectRightColumnLeft(qs, pagerWidth);
+            if (detected > 0f && detected < pagerWidth) {
+                return detected;
+            }
+            if (qs.getWidth() > 0 && qs.getWidth() < pagerWidth) {
+                return layoutLeft(qs) + qs.getPaddingLeft();
+            }
+            if (qs.getWidth() > 0) {
+                if (dualVisible && !loggedMissingRightColumn) {
+                    loggedMissingRightColumn = true;
+                    warn("personal_tiles_container not found; falling back to screen midpoint");
+                }
+                return dualVisible ? pagerWidth * 0.5f : pagerWidth;
+            }
+            return pagerWidth;
+        }
+
+        private float detectRightColumnLeft(View root, int pagerWidth) {
+            float[] minLeft = {Float.MAX_VALUE};
+            scanRightColumn(root, pagerWidth, minLeft);
+            return minLeft[0] == Float.MAX_VALUE ? -1f : minLeft[0];
+        }
+
+        private void scanRightColumn(View view, int pagerWidth, float[] minLeft) {
+            if (view.getVisibility() != View.VISIBLE
+                    || view.getWidth() <= 0 || view.getHeight() <= 0) {
+                return;
+            }
+            float viewLeft = layoutLeft(view);
+            float left = viewLeft + view.getPaddingLeft();
+            float right = viewLeft + view.getWidth() - view.getPaddingRight();
+            boolean narrowerThanScreen = view.getWidth() < pagerWidth * 0.85f;
+            boolean inRightArea = left >= pagerWidth * 0.30f && right >= pagerWidth * 0.55f;
+            if (narrowerThanScreen && inRightArea) {
+                boolean meaningful = view.getWidth() >= pagerWidth * 0.15f
+                        || view.isClickable()
+                        || !(view instanceof ViewGroup);
+                if (meaningful) {
+                    if (left < minLeft[0]) minLeft[0] = left;
+                    return;
+                }
+            }
+            if (view instanceof ViewGroup) {
+                ViewGroup group = (ViewGroup) view;
+                for (int i = 0; i < group.getChildCount(); i++) {
+                    scanRightColumn(group.getChildAt(i), pagerWidth, minLeft);
+                }
+            }
         }
 
         float layoutLeft(View view) {
             // Screen coordinates include the native closing scale/translation; layout coordinates do not.
             float left = 0f;
-            while (view != pagerView) {
-                left += view.getLeft();
-                if (!(view.getParent() instanceof View)) break;
-                view = (View) view.getParent();
-                left -= view.getScrollX();
+            View current = view;
+            while (current != null && current != pagerView) {
+                left += current.getLeft();
+                if (!(current.getParent() instanceof View)) {
+                    return left - layoutLeftToRoot(pagerView);
+                }
+                current = (View) current.getParent();
+                left -= current.getScrollX();
             }
             return left;
         }
 
+        private float layoutLeftToRoot(View view) {
+            float left = 0f;
+            View current = view;
+            while (current != null) {
+                left += current.getLeft();
+                if (!(current.getParent() instanceof View)) break;
+                current = (View) current.getParent();
+                left -= current.getScrollX();
+            }
+            return left;
+        }
+
+        private boolean isNotificationRow(View view) {
+            if (notificationRow != null) return notificationRow.isInstance(view);
+            return view.getClass().getSimpleName().contains("NotificationRow");
+        }
+
         boolean notificationContentAt(MotionEvent event) {
-            int[] location = new int[2];
-            stack.getLocationOnScreen(location);
-            View child = (View) call(stack, "getChildAtPosition", event.getRawX() - location[0],
-                    false, false, event.getRawY() - location[1]);
-            if (child != null) {
-                if (notificationRow.isInstance(child)) return true;
-                if (interactiveAt(child, event)) return true;
+            if (getChildAtPositionMethod != null) {
+                int[] location = new int[2];
+                stack.getLocationOnScreen(location);
+                Object[] args = packGetChildAtPositionArgs(getChildAtPositionMethod,
+                        event.getRawX() - location[0], event.getRawY() - location[1]);
+                Object result = invokeMethod(getChildAtPositionMethod, stack, args);
+                if (result instanceof View) {
+                    View child = (View) result;
+                    if (isNotificationRow(child)) return true;
+                    if (interactiveAt(child, event)) return true;
+                }
+            } else if (stack instanceof ViewGroup) {
+                ViewGroup group = (ViewGroup) stack;
+                int rawX = (int) event.getRawX();
+                int rawY = (int) event.getRawY();
+                Rect bounds = new Rect();
+                for (int i = group.getChildCount() - 1; i >= 0; i--) {
+                    View child = group.getChildAt(i);
+                    if (!child.isShown() || child.getAlpha() == 0f) continue;
+                    if (!child.getGlobalVisibleRect(bounds) || !bounds.contains(rawX, rawY)) {
+                        continue;
+                    }
+                    if (isNotificationRow(child) || interactiveAt(child, event)) return true;
+                }
             }
             return interactiveAt(content, event);
         }
@@ -473,18 +1174,26 @@ public final class DualShadeHook extends XposedModule {
             if (touchOnQs) {
                 dispatchingQs = true;
                 try {
-                    return (boolean) call(qsManager, "dispatchTouchEvent", event);
+                    if (qsDispatchTouchMethod != null) {
+                        return Boolean.TRUE.equals(invokeMethod(qsDispatchTouchMethod, qsManager, event));
+                    }
+                    View qs = getQsPanelView();
+                    return qs != null && dispatchTranslated(qs, event);
                 } finally {
                     dispatchingQs = false;
                 }
             }
             // Bypass the panel's old, centered QS hit region, preserving native row gestures.
+            return dispatchTranslated(content, event);
+        }
+
+        private boolean dispatchTranslated(View target, MotionEvent event) {
             int[] location = new int[2];
-            content.getLocationOnScreen(location);
+            target.getLocationOnScreen(location);
             MotionEvent translated = MotionEvent.obtain(event);
             translated.setLocation(event.getRawX() - location[0], event.getRawY() - location[1]);
             try {
-                return content.dispatchTouchEvent(translated);
+                return target.dispatchTouchEvent(translated);
             } finally {
                 translated.recycle();
             }
@@ -493,6 +1202,12 @@ public final class DualShadeHook extends XposedModule {
         void restore() {
             content.setTranslationX(originalTranslation);
             if (duplicateIcons != null) duplicateIcons.setAlpha(originalIconsAlpha);
+        }
+
+        void dispose() {
+            disabled = true;
+            content.removeOnLayoutChangeListener(layoutListener);
+            restore();
         }
     }
 }

@@ -4,14 +4,14 @@
 
 ## 测试准备
 
-1. 使用已授权 USB ADB、可用 Root 的 OPD2413，保存当前操作。
+1. 使用已授权 USB ADB、可用 Root 的目标设备（基准验证机型为 OPD2413），保存当前操作。
 2. 记录固件、SystemUI、LSPosed 版本及分离模式、屏幕方向和相关模块状态。
 3. 重启 SystemUI 后正常解锁；不要操作私人通知、关闭其他模块或清空系统通知。
 4. 记录临时修改的旋转／常亮设置，测试结束后恢复。
 
 ```sh
 adb devices -l
-SERIAL='<目标 OPD2413 的 ADB 序列号>'
+SERIAL='<目标设备的 ADB 序列号>'
 adb -s "$SERIAL" shell getprop ro.product.model
 adb -s "$SERIAL" shell getprop ro.build.version.sdk
 adb -s "$SERIAL" shell dumpsys package com.android.systemui
@@ -109,6 +109,16 @@ ffmpeg -i review-redacted.mp4 -vf 'setpts=4*PTS' \
 
 OPD2413，Android 16 / ColorOS 16.1，固件 `OPD2413_16.0.9.400(CN01)`，SystemUI `16.99.12`（169912），KernelSU。
 
+### 0.6.0
+
+框架：LSPosed IT `2.2.2`，API 102。
+
+- debug／release 构建和 lint 通过：0 错误，分别有 5／4 项警告；release APK 检查确认 `minSdk=35`、`targetSdk=36`、含 API 102 静态作用域元数据、无调试组件或通知发布权限。
+- 独立 JVM 兼容测试覆盖 14 组场景（R8 `$N` 后缀、父类重载、AOSP/R8 `fling`、`collapse`/`collapseQSPanel`/`getChildAtPosition` 参数排列、`TouchHandler`/`SeparateQSHost` 多级发现等）全部通过；`bash -n scripts/recover-device.sh` 与仓库同步单测 7/7 通过。
+- 正式包通过 v3 签名及 16 KiB zipalign 检查；覆盖安装至 OPD2413 并重载 SystemUI 后，LSPosed 日志确认 16 项 Hook 正常挂载且无警告，双栏开合联动与通知在左半空白区域居中位置已实机确认。
+
+未实机测试其他机型（如 OPD2404）及 ColorOS 15 固件，亦未完整复测锁屏、分离模式切换、全部通知模板及高帧率录屏。
+
 ### 0.5.0
 
 框架：LSPosed IT `2.2.1-it (7920)`，API 102。
@@ -137,14 +147,14 @@ OPD2413，Android 16 / ColorOS 16.1，固件 `OPD2413_16.0.9.400(CN01)`，System
 
 | 现象 | 首先检查 |
 | --- | --- |
-| 模块无效 | LSPosed 是否支持现代 API 102、是否识别并启用新包、SystemUI 静态作用域是否启用、是否重载进程、型号是否匹配 |
+| 模块无效 | LSPosed 是否支持现代 API 102、是否识别并启用新包、SystemUI 静态作用域是否启用、是否重载进程、日志是否提示 SystemUI 接口不兼容 |
 | 新固件无双栏、找不到类／字段／方法 | 记录实际版本和模块日志，按[固件适配步骤](DEVELOPMENT.md#9-故障处理与适配新固件)检查私有 API 变化 |
 | 只出现一栏、空白手势或控件异常 | 检查是否解锁横屏并开启分离模式，分别复现左右入口与触摸位置 |
 | 通知横向跳动、动画拖尾或回弹异常 | 记录原速视频及帧时间，区分设备画面与录屏导出问题 |
 | 极速重拉停在桌面 | 记录操作间隔与日志，对照已知边界 |
 
 ```sh
-adb -s "$SERIAL" shell logcat -d -v brief -s 'OPD2413DualShade:*'
+adb -s "$SERIAL" shell logcat -d -v brief -s 'OneShade:*'
 ```
 
 日志被过滤时可查看 LSPosed 模块日志。反馈时提供版本、步骤和脱敏日志，不提交私人通知、解锁凭据或设备标识。
@@ -155,6 +165,6 @@ adb -s "$SERIAL" shell logcat -d -v brief -s 'OPD2413DualShade:*'
 ./scripts/recover-device.sh "$SERIAL"
 ```
 
-脚本先确认设备型号，再卸载**本项目包**，仅在卸载成功后重启 SystemUI。没有指定序列号或型号不是 OPD2413 时会退出，不执行卸载；不会停用框架、删除其他模块或清空用户通知。
+脚本按指定序列号读取并显示设备型号，再卸载**本项目包**，仅在卸载成功后重启 SystemUI；也可传入第二个参数 `[expected-model]` 额外核对机型（如 `./scripts/recover-device.sh "$SERIAL" OPD2413`）。没有指定序列号或机型与显式期望不一致时会退出，不执行卸载；不会停用框架、删除其他模块或清空用户通知。
 
 模块卸载会删除本模块数据。脚本需要已有 ADB 授权和可用 Root，无法保证在所有系统故障或尚未解锁的启动阶段可执行；不要把它当作刷机／开机故障恢复工具。

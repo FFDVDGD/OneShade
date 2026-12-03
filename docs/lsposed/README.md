@@ -2,7 +2,7 @@
 
 **通知在左，控制中心在右。**
 
-OneShade 是适用于 OPD2413 的 LSPosed 模块，让 ColorOS 在横屏时同时显示通知和控制中心，保留系统原生交互与动画。
+OneShade 是面向 ColorOS 的 LSPosed 模块，让支持通知与控制中心分离模式的设备在横屏时同时显示两栏，保留系统原生交互与动画。
 
 ![原生双栏效果，个人信息已遮挡](https://raw.githubusercontent.com/FFDVDGD/OneShade/main/docs/images/dual-shade.png)
 
@@ -15,10 +15,10 @@ OneShade 是适用于 OPD2413 的 LSPosed 模块，让 ColorOS 在横屏时同�
 
 ## 使用要求
 
-- OPD2413，Android 16 及以上，ColorOS 通知与控制中心分离模式。
+- ColorOS（Android 15 及以上），并开启通知与控制中心分离模式。
 - 已 Root，并安装支持 **Xposed API 102** 的 LSPosed。
 
-已在 ColorOS 16.1 上测试；不锁定具体固件版本，但新固件仍可能需要适配。其他型号暂不支持。
+仅在 OPD2413（ColorOS 16.1 / Android 16）上完成实机验证。模块已移除强制机型校验，并在运行时按实际系统界面结构动态匹配接口；其他机型与固件按现状（as is）提供，不保证可用性。遇到不兼容的 SystemUI 时，模块会自动停用并回退原生行为。
 
 ## 下载与安装
 

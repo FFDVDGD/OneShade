@@ -6,4 +6,7 @@ local.properties
 *.idsig
 *.jks
 *.keystore
+*.p12
+*.pfx
 keystore.properties
+/signing/
