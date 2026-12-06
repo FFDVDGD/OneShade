@@ -109,6 +109,16 @@ ffmpeg -i review-redacted.mp4 -vf 'setpts=4*PTS' \
 
 OPD2413，Android 16 / ColorOS 16.1，固件 `OPD2413_16.0.9.400(CN01)`，SystemUI `16.99.12`（169912），KernelSU。
 
+### 0.6.1
+
+框架：LSPosed IT `2.2.2`，API 102。
+
+- debug／release 构建和 lint 通过：0 错误，分别有 5／4 项警告；release APK 检查确认 `versionCode=8`、`versionName=0.6.1`、`minSdk=35`、`targetSdk=36`、含 API 102 静态作用域元数据、无调试组件／通知发布权限／框架 API 实现类。
+- 独立 JVM 兼容测试 14 组场景全部通过；`bash -n scripts/recover-device.sh` 与仓库同步单测 7/7 通过。
+- 正式包通过 v3 签名及 16 KiB zipalign 检查并安装至 OPD2413 重载 SystemUI；LSPosed 日志确认 16 项 Hook 正常挂载且无警告，双通道跟手下拉、状态栏无缝过渡以及右侧重复时钟／日期／运营商和左侧假状态栏隐藏均已实机确认。
+
+未实机测试其他机型（如 OPD2404）及 ColorOS 15 固件，亦未完整复测锁屏、分离模式切换与全部通知模板。
+
 ### 0.6.0
 
 框架：LSPosed IT `2.2.2`，API 102。

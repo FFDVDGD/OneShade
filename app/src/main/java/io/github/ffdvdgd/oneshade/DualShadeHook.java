@@ -190,9 +190,21 @@ public final class DualShadeHook extends XposedModule {
                 if (inherited && !notification.isInstance(chain.getThisObject())) {
                     return chain.proceed();
                 }
-                if (shade != null) {
+                DualShade current = shade;
+                if (current != null && current.active()) {
                     try {
-                        shade.onFling(false, (boolean) chain.getArg(expandIndex));
+                        boolean expand = (boolean) chain.getArg(expandIndex);
+                        if (current.openingDualTouch) {
+                            current.openingNotifFlingFired = true;
+                            if (current.openingQsFlingDecided
+                                    && expand != current.openingQsFlingExpand) {
+                                Object[] args = chain.getArgs().toArray();
+                                args[expandIndex] = current.openingQsFlingExpand;
+                                return chain.proceed(args);
+                            }
+                            return chain.proceed();
+                        }
+                        current.onFling(false, expand);
                     } catch (Throwable error) {
                         fail(error);
                     }
@@ -235,9 +247,23 @@ public final class DualShadeHook extends XposedModule {
                 if (inherited && !qsAnimator.isInstance(chain.getThisObject())) {
                     return chain.proceed();
                 }
-                if (shade != null) {
+                DualShade current = shade;
+                if (current != null && current.active()) {
                     try {
-                        shade.onFling(true, (boolean) chain.getArg(expandIndex));
+                        boolean expand = (boolean) chain.getArg(expandIndex);
+                        if (current.openingDualTouch) {
+                            current.openingQsFlingDecided = true;
+                            current.openingQsFlingExpand = expand;
+                            if (expand) {
+                                current.dualVisible = true;
+                                current.closing = false;
+                                current.leader = 2;
+                            } else if (current.dualVisible) {
+                                current.closing = true;
+                            }
+                        } else {
+                            current.onFling(true, expand);
+                        }
                     } catch (Throwable error) {
                         fail(error);
                     }
@@ -336,7 +362,10 @@ public final class DualShadeHook extends XposedModule {
                 if (inherited && !owner.isInstance(chain.getThisObject())) return chain.proceed();
                 DualShade current = shade;
                 if (current != null && current.active()) {
-                    if (current.expansionCallbackDepth > 0) return suppressedReturn;
+                    if (current.expansionCallbackDepth > 0 || current.openingDualTouch
+                            || (current.syncing && !current.closing)) {
+                        return suppressedReturn;
+                    }
                     if (qs && !qsFlingHooked && current.dualVisible
                             && !current.closing && !current.syncing) {
                         try {
@@ -364,9 +393,10 @@ public final class DualShadeHook extends XposedModule {
             boolean inherited = method.getDeclaringClass() != pager;
             installHook(method, chain -> {
                 if (inherited && !pager.isInstance(chain.getThisObject())) return chain.proceed();
-                // Open either side through notifications; start QS's own native animation alongside it.
+                // Open either side through QS so QS's unshifted seamless status bar handles
+                // the top-bar transition continuously while notifications expand alongside it.
                 // New gestures in an already open shade are routed directly to their pane below.
-                return shade != null && shade.active() ? false : chain.proceed();
+                return shade != null && shade.active() ? true : chain.proceed();
             });
             count++;
         }
@@ -383,9 +413,9 @@ public final class DualShadeHook extends XposedModule {
         }
         for (Method method : targets) {
             installHook(method, chain -> {
-                // QS otherwise intercepts every tile tap when notifications are expanded.
+                // QS otherwise intercepts drags/tile taps whenever notifications are expanded.
                 DualShade current = shade;
-                if (current != null && current.dispatchingQs && current.dualVisible
+                if (current != null && (current.dualVisible || current.openingDualTouch)
                         && current.active()) {
                     return true;
                 }
@@ -424,7 +454,8 @@ public final class DualShadeHook extends XposedModule {
             installHook(method, chain -> {
                 if (inherited && !pager.isInstance(chain.getThisObject())) return chain.proceed();
                 DualShade current = shade;
-                if (current != null && current.dualVisible && current.active()) {
+                if (current != null && (current.dualVisible || current.openingDualTouch)
+                        && current.active()) {
                     Object[] args = chain.getArgs().toArray();
                     args[alphaIndex] = 1f;
                     return chain.proceed(args);
@@ -471,10 +502,13 @@ public final class DualShadeHook extends XposedModule {
                 return chain.proceed();
             }
             DualShade current = shade;
-            if (current == null || !current.routingTouch || !current.active()) {
+            if (current == null || !current.active()) {
                 return chain.proceed();
             }
             MotionEvent event = (MotionEvent) chain.getArg(0);
+            if (!current.routingTouch) {
+                return current.handleOpeningTouch(chain, event);
+            }
             try {
                 return current.dispatch(event);
             } catch (Throwable error) {
@@ -520,6 +554,64 @@ public final class DualShadeHook extends XposedModule {
         }
     }
 
+    private static final class HiddenView {
+        final View view;
+        final int originalVisibility;
+        boolean attached;
+
+        HiddenView(View view) {
+            this.view = view;
+            this.originalVisibility = view.getVisibility();
+            this.attached = view.isAttachedToWindow();
+        }
+
+        boolean isDetachedAfterAttach() {
+            if (view.isAttachedToWindow()) {
+                attached = true;
+                return false;
+            }
+            return attached;
+        }
+
+        void hide() {
+            if (view.getVisibility() != View.INVISIBLE) {
+                view.setVisibility(View.INVISIBLE);
+            }
+        }
+
+        void restore() {
+            view.setVisibility(originalVisibility);
+        }
+    }
+
+    private static final class CounterTranslatedView {
+        final View view;
+        final float originalTranslationX;
+        boolean attached;
+
+        CounterTranslatedView(View view) {
+            this.view = view;
+            this.originalTranslationX = view.getTranslationX();
+            this.attached = view.isAttachedToWindow();
+        }
+
+        boolean isDetachedAfterAttach() {
+            if (view.isAttachedToWindow()) {
+                attached = true;
+                return false;
+            }
+            return attached;
+        }
+
+        void apply(float parentDeltaX) {
+            view.setTranslationX(originalTranslationX - parentDeltaX);
+        }
+
+        void restore() {
+            view.setTranslationX(originalTranslationX);
+        }
+    }
+
     private final class DualShade {
         private final Object controller;
         private final Object notificationController;
@@ -554,9 +646,13 @@ public final class DualShadeHook extends XposedModule {
         private final Method getChildAtPositionMethod;
         private final Method transitionAlphaMethod;
 
-        private View duplicateIcons;
-        private boolean duplicateIconsAttached;
-        private float originalIconsAlpha;
+        private HiddenView duplicateIcons;
+        private final List<HiddenView> duplicateRightClocks = new ArrayList<>();
+        private final List<HiddenView> duplicateRightCarriers = new ArrayList<>();
+        private final List<HiddenView> duplicateFakeStatusFrames = new ArrayList<>();
+        private final List<CounterTranslatedView> counterTranslatedStatusViews = new ArrayList<>();
+        private boolean simpleFakeStatusAttached;
+        private boolean keyguardHeaderAttached;
         private int leader; // 0: closed, 1: notifications, 2: QS
         private int expansionCallbackDepth;
         private float notifyFraction;
@@ -567,6 +663,11 @@ public final class DualShadeHook extends XposedModule {
         private boolean touchOnQs;
         private boolean routingTouch;
         private boolean dispatchingQs;
+        private boolean openingDualTouch;
+        private boolean openingQsFlingDecided;
+        private boolean openingQsFlingExpand;
+        private boolean openingNotifFlingFired;
+        private long lastOpeningDownTime = -1L;
         private boolean disabled;
         private boolean loggedMissingRightColumn;
 
@@ -920,8 +1021,16 @@ public final class DualShadeHook extends XposedModule {
             if (syncing || !active()) return;
             // Native expand emits a zero-height update before its global-layout fling.
             if (!qs && fraction <= 0f && isInstantExpanding()) return;
-            if (fraction > 0f && !dualVisible) onFling(qs, true);
-            if (dualVisible && notifyFraction <= 0f && qsFraction <= 0f) {
+            if (openingDualTouch) {
+                if (fraction > 0f) {
+                    dualVisible = true;
+                    closing = false;
+                    leader = 2;
+                }
+            } else if (fraction > 0f && !dualVisible) {
+                onFling(qs, true);
+            }
+            if (dualVisible && !openingDualTouch && notifyFraction <= 0f && qsFraction <= 0f) {
                 dualVisible = false;
                 closing = false;
                 leader = 0;
@@ -969,6 +1078,9 @@ public final class DualShadeHook extends XposedModule {
                 dualVisible = false;
                 closing = false;
                 leader = 0;
+                openingDualTouch = false;
+                openingQsFlingDecided = false;
+                openingNotifFlingFired = false;
                 if (wasDualVisible) {
                     if (previousLeader == 2 && !isKeyguardVisible()) {
                         collapseNotificationWithoutAnimate();
@@ -1001,25 +1113,256 @@ public final class DualShadeHook extends XposedModule {
                 translationX = targetLeft - layoutLeft(content);
             }
             content.setTranslationX(translationX);
-            // The simple header is inflated after the pager's onInit; scope to it, not keyguard/QS.
-            if (duplicateIcons != null) {
-                if (duplicateIcons.isAttachedToWindow()) {
-                    duplicateIconsAttached = true;
-                } else if (duplicateIconsAttached) {
-                    duplicateIcons = null;
-                    duplicateIconsAttached = false;
+            float contentDeltaX = translationX - originalTranslation;
+            syncCounterTranslatedStatusViews(contentDeltaX);
+            syncLeftFakeStatusFrames();
+            syncLeftDuplicateIcons();
+            syncRightDuplicateClocks();
+            syncRightDuplicateCarriers();
+        }
+
+        private void syncCounterTranslatedStatusViews(float contentDeltaX) {
+            boolean removed = false;
+            for (int i = counterTranslatedStatusViews.size() - 1; i >= 0; i--) {
+                if (counterTranslatedStatusViews.get(i).isDetachedAfterAttach()) {
+                    counterTranslatedStatusViews.remove(i);
+                    removed = true;
                 }
             }
+            if (removed) {
+                keyguardHeaderAttached = false;
+            }
+            if (!keyguardHeaderAttached) {
+                if (trackCounterTranslated(findView(content, "keyguard_header"))) {
+                    keyguardHeaderAttached = true;
+                }
+            }
+            for (CounterTranslatedView entry : counterTranslatedStatusViews) {
+                entry.apply(contentDeltaX);
+            }
+        }
+
+        private void syncLeftFakeStatusFrames() {
+            boolean removed = false;
+            for (int i = duplicateFakeStatusFrames.size() - 1; i >= 0; i--) {
+                if (duplicateFakeStatusFrames.get(i).isDetachedAfterAttach()) {
+                    duplicateFakeStatusFrames.remove(i);
+                    removed = true;
+                }
+            }
+            if (removed) simpleFakeStatusAttached = false;
+            if (!simpleFakeStatusAttached) {
+                View simpleFooter = findView(notificationView, "simple_qs_footer");
+                if (simpleFooter != null) {
+                    // Hide the notification pane's redundant seamless fake status bar frames so
+                    // only QS's unshifted separateqs_fake_status_layout drives the status bar
+                    // transition without fighting or shifting left.
+                    hideFakeStatusDescendants(findView(simpleFooter, "simple_qs_fake_status_layout"));
+                    hideFakeStatusDescendants(findView(simpleFooter, "simple_qs_fixed_fake_status_layout"));
+                    if (duplicateFakeStatusFrames.isEmpty() && simpleFooter instanceof ViewGroup) {
+                        ViewGroup footerGroup = (ViewGroup) simpleFooter;
+                        for (int i = 0; i < footerGroup.getChildCount(); i++) {
+                            View child = footerGroup.getChildAt(i);
+                            if (containsFakeStatusFrame(child)) {
+                                hideFakeStatusDescendants(child);
+                            }
+                        }
+                    }
+                    if (!duplicateFakeStatusFrames.isEmpty()) {
+                        simpleFakeStatusAttached = true;
+                        log("Left fake status frames suppressed (" + duplicateFakeStatusFrames.size() + ")");
+                    }
+                }
+            }
+            for (HiddenView entry : duplicateFakeStatusFrames) {
+                entry.hide();
+            }
+        }
+
+        private void hideFakeStatusDescendants(View container) {
+            if (!(container instanceof ViewGroup)) return;
+            ViewGroup group = (ViewGroup) container;
+            for (int i = 0; i < group.getChildCount(); i++) {
+                View child = group.getChildAt(i);
+                trackHiddenView(duplicateFakeStatusFrames, child);
+                if (child instanceof ViewGroup) {
+                    hideFakeStatusDescendants(child);
+                }
+            }
+        }
+
+        private void trackHiddenView(List<HiddenView> list, View view) {
+            if (view == null) return;
+            for (HiddenView existing : list) {
+                if (existing.view == view) return;
+            }
+            list.add(new HiddenView(view));
+        }
+
+        private boolean trackCounterTranslated(View view) {
+            if (view == null || !isDescendantOf(view, content)) return false;
+            for (CounterTranslatedView existing : counterTranslatedStatusViews) {
+                if (existing.view == view) return true;
+            }
+            counterTranslatedStatusViews.add(new CounterTranslatedView(view));
+            return true;
+        }
+
+        private boolean isDescendantOf(View view, View ancestor) {
+            View current = view;
+            while (current != null) {
+                if (current == ancestor) return true;
+                if (!(current.getParent() instanceof View)) break;
+                current = (View) current.getParent();
+            }
+            return false;
+        }
+
+        private boolean containsFakeStatusFrame(View view) {
+            if (view == null) return false;
+            if (view.getClass().getSimpleName().endsWith("FakeFrame")) return true;
+            if (view instanceof ViewGroup) {
+                ViewGroup group = (ViewGroup) view;
+                for (int i = 0; i < group.getChildCount(); i++) {
+                    if (containsFakeStatusFrame(group.getChildAt(i))) return true;
+                }
+            }
+            return false;
+        }
+
+        private void syncLeftDuplicateIcons() {
+            // The simple header is inflated after the pager's onInit; scope to it, not keyguard/QS.
+            if (duplicateIcons != null && duplicateIcons.isDetachedAfterAttach()) {
+                duplicateIcons = null;
+            }
             if (duplicateIcons == null) {
-                duplicateIcons = findView(findView(notificationView, "simple_qs_footer"),
+                View icons = findView(findView(notificationView, "simple_qs_footer"),
                         "quick_qs_status_icons");
-                if (duplicateIcons != null) {
-                    duplicateIconsAttached = duplicateIcons.isAttachedToWindow();
-                    originalIconsAlpha = duplicateIcons.getAlpha();
+                if (icons != null) {
+                    duplicateIcons = new HiddenView(icons);
                     log("Left status icons attached");
                 }
             }
-            if (duplicateIcons != null) duplicateIcons.setAlpha(0f);
+            if (duplicateIcons != null) duplicateIcons.hide();
+        }
+
+        private void syncRightDuplicateClocks() {
+            for (int i = duplicateRightClocks.size() - 1; i >= 0; i--) {
+                if (duplicateRightClocks.get(i).isDetachedAfterAttach()) {
+                    duplicateRightClocks.remove(i);
+                }
+            }
+            if (duplicateRightClocks.isEmpty()) {
+                View qs = getQsPanelView();
+                if (qs != null) {
+                    View entrance = findView(qs, "qs_quick_entrance_container");
+                    View searchRoot = entrance != null ? entrance : qs;
+                    View dateContainer = findView(searchRoot, "qs_date_container");
+                    if (dateContainer != null) {
+                        trackHiddenRightClock(dateContainer);
+                        if (dateContainer instanceof ViewGroup) {
+                            ViewGroup group = (ViewGroup) dateContainer;
+                            for (int i = 0; i < group.getChildCount(); i++) {
+                                trackHiddenRightClock(group.getChildAt(i));
+                            }
+                        }
+                    } else {
+                        trackHiddenRightClock(findView(searchRoot, "oplus_qs_clock"));
+                        trackHiddenRightClock(findView(searchRoot, "oplus_qs_date"));
+                        if (duplicateRightClocks.isEmpty()) {
+                            scanRightClockFallback(searchRoot);
+                        }
+                    }
+                    if (!duplicateRightClocks.isEmpty()) {
+                        log("Right duplicate clock attached (" + duplicateRightClocks.size() + ")");
+                    }
+                }
+            }
+            for (HiddenView entry : duplicateRightClocks) {
+                entry.hide();
+            }
+        }
+
+        private void trackHiddenRightClock(View view) {
+            if (view == null) return;
+            for (HiddenView existing : duplicateRightClocks) {
+                if (existing.view == view) return;
+            }
+            duplicateRightClocks.add(new HiddenView(view));
+        }
+
+        private void scanRightClockFallback(View view) {
+            if (view == null) return;
+            String simpleName = view.getClass().getSimpleName();
+            // Avoid touching status-bar / fake-status-bar clock views.
+            if (simpleName.contains("FakeFrame") || simpleName.contains("QuickStatusBarHeader")) {
+                return;
+            }
+            if (simpleName.contains("QSClock") || simpleName.contains("QSDate")) {
+                trackHiddenRightClock(view);
+                return;
+            }
+            if (view instanceof ViewGroup) {
+                ViewGroup group = (ViewGroup) view;
+                for (int i = 0; i < group.getChildCount(); i++) {
+                    scanRightClockFallback(group.getChildAt(i));
+                }
+            }
+        }
+
+        private void syncRightDuplicateCarriers() {
+            for (int i = duplicateRightCarriers.size() - 1; i >= 0; i--) {
+                if (duplicateRightCarriers.get(i).isDetachedAfterAttach()) {
+                    duplicateRightCarriers.remove(i);
+                }
+            }
+            if (duplicateRightCarriers.isEmpty()) {
+                View qs = getQsPanelView();
+                if (qs != null) {
+                    View statusBarRoot = findView(qs, "qs_status_bar_container_layout");
+                    if (statusBarRoot == null) {
+                        statusBarRoot = findView(qs, "header");
+                    }
+                    if (statusBarRoot != null) {
+                        View carrier = findView(statusBarRoot, "qs_carrier_text");
+                        if (carrier != null) {
+                            trackHiddenView(duplicateRightCarriers, carrier);
+                            if (carrier.getParent() instanceof ViewGroup) {
+                                ViewGroup parent = (ViewGroup) carrier.getParent();
+                                if (parent != statusBarRoot && parent.getChildCount() == 1) {
+                                    trackHiddenView(duplicateRightCarriers, parent);
+                                }
+                            }
+                        } else {
+                            View statusIcons = findView(statusBarRoot, "quick_qs_status_icons");
+                            scanRightCarrierFallback(statusBarRoot, statusIcons);
+                        }
+                        if (!duplicateRightCarriers.isEmpty()) {
+                            log("Right duplicate carrier attached ("
+                                    + duplicateRightCarriers.size() + ")");
+                        }
+                    }
+                }
+            }
+            for (HiddenView entry : duplicateRightCarriers) {
+                entry.hide();
+            }
+        }
+
+        private void scanRightCarrierFallback(View view, View statusIcons) {
+            if (view == null || view == statusIcons) return;
+            String simpleName = view.getClass().getSimpleName();
+            if (simpleName.contains("FakeFrame")) return;
+            if (simpleName.contains("CarrierText")) {
+                trackHiddenView(duplicateRightCarriers, view);
+                return;
+            }
+            if (view instanceof ViewGroup) {
+                ViewGroup group = (ViewGroup) view;
+                for (int i = 0; i < group.getChildCount(); i++) {
+                    scanRightCarrierFallback(group.getChildAt(i), statusIcons);
+                }
+            }
         }
 
         float rightColumnLeft() {
@@ -1165,6 +1508,117 @@ public final class DualShadeHook extends XposedModule {
             return false;
         }
 
+        Object handleOpeningTouch(XposedInterface.Chain chain, MotionEvent event)
+                throws Throwable {
+            int action = event.getActionMasked();
+            if (action == MotionEvent.ACTION_DOWN) {
+                if (event.getDownTime() == lastOpeningDownTime) {
+                    return chain.proceed();
+                }
+                if (!dualVisible && notifyFraction <= 0f && qsFraction <= 0f) {
+                    Object result = chain.proceed();
+                    if (Boolean.TRUE.equals(result) && active()) {
+                        try {
+                            lastOpeningDownTime = event.getDownTime();
+                            openingQsFlingDecided = false;
+                            openingNotifFlingFired = false;
+                            openingDualTouch = true;
+                            refresh();
+                            if (!dispatchOpeningToNotification(event)) {
+                                openingDualTouch = false;
+                            }
+                        } catch (Throwable error) {
+                            openingDualTouch = false;
+                            fail(error);
+                        }
+                    }
+                    return result;
+                }
+                return chain.proceed();
+            }
+            if (!openingDualTouch) {
+                return chain.proceed();
+            }
+            Object result = chain.proceed();
+            try {
+                dispatchOpeningToNotification(event);
+            } catch (Throwable error) {
+                fail(error);
+            } finally {
+                if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                    try {
+                        finishOpeningDualTouch();
+                    } catch (Throwable error) {
+                        openingDualTouch = false;
+                        fail(error);
+                    }
+                }
+            }
+            return result;
+        }
+
+        private boolean dispatchOpeningToNotification(MotionEvent event) {
+            MotionEvent copy = MotionEvent.obtain(event);
+            try {
+                return notificationView.dispatchTouchEvent(copy);
+            } finally {
+                copy.recycle();
+            }
+        }
+
+        private void finishOpeningDualTouch() {
+            boolean qsDecided = openingQsFlingDecided;
+            boolean qsExpand = openingQsFlingExpand;
+            boolean notifFired = openingNotifFlingFired;
+            openingDualTouch = false;
+            openingQsFlingDecided = false;
+            openingNotifFlingFired = false;
+            if (!active()) return;
+            if (qsDecided) {
+                if (qsExpand) {
+                    dualVisible = true;
+                    closing = false;
+                    leader = 2;
+                    if (!notifFired && notifyFraction < 1f) {
+                        syncing = true;
+                        try {
+                            expandNotification();
+                        } finally {
+                            syncing = false;
+                        }
+                    }
+                    log("Dual interactive expand; leader=2; notifFling=" + notifFired);
+                } else {
+                    if (!notifFired && notifyFraction > 0f) {
+                        closing = true;
+                        syncing = true;
+                        try {
+                            collapseNotification();
+                        } finally {
+                            syncing = false;
+                        }
+                    }
+                    log("Dual interactive cancel; leader=2; notifFling=" + notifFired);
+                }
+            } else if (notifyFraction > 0f && qsFraction <= 0f) {
+                closing = true;
+                syncing = true;
+                try {
+                    collapseNotification();
+                } finally {
+                    syncing = false;
+                }
+            } else if (qsFraction > 0f && notifyFraction <= 0f) {
+                onFling(true, true);
+            }
+            if (dualVisible && notifyFraction <= 0f && qsFraction <= 0f) {
+                dualVisible = false;
+                closing = false;
+                leader = 0;
+            }
+            refresh();
+        }
+
         boolean dispatch(MotionEvent event) {
             if (event.getActionMasked() == MotionEvent.ACTION_DOWN) {
                 // QS already implements native blank-space tap and upward-swipe collapse.
@@ -1201,7 +1655,19 @@ public final class DualShadeHook extends XposedModule {
 
         void restore() {
             content.setTranslationX(originalTranslation);
-            if (duplicateIcons != null) duplicateIcons.setAlpha(originalIconsAlpha);
+            for (CounterTranslatedView entry : counterTranslatedStatusViews) {
+                entry.restore();
+            }
+            for (HiddenView entry : duplicateFakeStatusFrames) {
+                entry.restore();
+            }
+            if (duplicateIcons != null) duplicateIcons.restore();
+            for (HiddenView entry : duplicateRightClocks) {
+                entry.restore();
+            }
+            for (HiddenView entry : duplicateRightCarriers) {
+                entry.restore();
+            }
         }
 
         void dispose() {

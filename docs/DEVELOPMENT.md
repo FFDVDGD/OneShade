@@ -96,6 +96,8 @@ Android 15（API 35，ColorOS 15 引入分离模式）是安装下限。其他�
 - `notification_stack_scroller`：原生通知列表，用于通知行命中。
 - `personal_tiles_container`：右栏静态起点，决定左侧可用空间。
 - `simple_qs_footer/quick_qs_status_icons`：延迟加载的重复左侧图标组。
+- `simple_qs_footer/simple_qs_fake_status_layout` 与 `simple_qs_fixed_fake_status_layout`：通知侧冗余假状态栏帧，双栏期间隐藏以免与控制中心无缝状态栏冲突或随通知左移。
+- `qs_quick_entrance_container/qs_date_container` 与 `qs_status_bar_container_layout/qs_carrier_text`：右侧重复时钟／日期星期与重复运营商文字，双栏期间以 `INVISIBLE` 隐藏。
 
 ## 5. Hook 表
 
@@ -105,16 +107,16 @@ Android 15（API 35，ColorOS 15 引入分离模式）是安装下限。其他�
 | --- | --- | --- |
 | pager `onInit` | after | 必需；捕获完成初始化的对象，重初始化前先清理旧实例并记录实际 SystemUI 版本 |
 | pager `updateQSExpandFraction` / `updateNotifyExpandFraction` | before + after | 必需；按 `float` 参数位置匹配，在原始回调内抑制互斥收起，之后保存进度并联动 |
-| notification `fling` | before | 按参数签名自动识别 `expand` 布尔参数（兼容标准 AOSP 与 R8 重排）；缺失时回退到 `notifyNTEndMotionEvent` / `collapse` |
-| QS animator `onFling` | before | 按 `boolean` 参数位置匹配；类或方法缺失时回退到 `notifySeparateQSEndMotionEvent` 与 `collapseQSPanel` |
+| notification `fling` | before | 按参数签名自动识别 `expand` 布尔参数（兼容标准 AOSP 与 R8 重排）；初始双通道跟手下拉抬手时按控制中心展开／取消判定统一方向；缺失时回退到 `notifyNTEndMotionEvent` / `collapse` |
+| QS animator `onFling` | before | 按 `boolean` 参数位置匹配；初始双通道跟手下拉期间记录控制中心的展开／取消判定，常规关闭或非触摸展开时触发联动；类或方法缺失时回退到 `notifySeparateQSEndMotionEvent` 与 `collapseQSPanel` |
 | QS animator `onTouchMove` | before | 可选优化；仅在同时匹配 `getDefaultSettingEngine()` 时启用，异常时仅关闭提前联动 |
 | pager `notifySeparateQSEndMotionEvent` / `notifyNTEndMotionEvent` | before + after | 展开结束时抑制第二套互斥收起策略；未挂上独立 fling Hook 时兼作收起回退触发 |
-| notification `collapseNotifPanelWithoutAnimate` / QS manager `collapseQSPanel` | before | 至少匹配其一；仅在展开回调深度大于 0 时按返回类型安全返回默认值阻止互斥收起 |
-| pager `getDownOnQsArea` | before | 可选；适用状态下初次左右下拉均走原生通知入口 |
-| QS `SeparateQSHost.getNtIsFullCollapsed` | before | 按原内部类名→所有内部类→QS 自身／字段类型→顶层类依次探测；分发 QS 触摸期间解除通知拦截 |
+| notification `collapseNotifPanelWithoutAnimate` / QS manager `collapseQSPanel` | before | 至少匹配其一；在展开回调深度大于 0、双通道初始下拉或展开同步期间按返回类型安全返回默认值阻止互斥收起 |
+| pager `getDownOnQsArea` | before | 可选；适用状态下初次左右下拉均先走原生控制中心入口，由控制中心未平移的 `separateqs_fake_status_layout` 接管状态栏无缝过渡 |
+| QS `SeparateQSHost.getNtIsFullCollapsed` | before | 按原内部类名→所有内部类→QS 自身／字段类型→顶层类依次探测；双栏可见或双通道初始下拉期间返回 `true`，避免通知状态阻断控制中心拖拽、状态栏无缝动画与磁贴点击 |
 | notification `updateVisibility`（含 `$N`） | after | 自动匹配任意 `$N` 后缀及父类声明；刷新共存布局或恢复原布局 |
-| pager `updateNotificationPanelAlpha` | before | 自动定位 `float` alpha 参数位置；双栏期间避免页控制器隐藏通知页 |
-| pager `TouchHandler` `onInterceptTouchEvent` / `onTouchEvent` | before | 必需；按原内部类名→内部类扫描→字段类型扫描定位，精确匹配 `(MotionEvent) -> boolean` 并按选定栏分发手势 |
+| pager `updateNotificationPanelAlpha` | before | 自动定位 `float` alpha 参数位置；双栏及双通道初始下拉期间避免页控制器隐藏通知页 |
+| pager `TouchHandler` `onInterceptTouchEvent` / `onTouchEvent` | before | 必需；按原内部类名→内部类扫描→字段类型扫描定位，精确匹配 `(MotionEvent) -> boolean`；初始下拉期间同步向控制中心与通知根视图分发原生触摸事件，双栏展开后按选定栏分发手势 |
 
 “before / after”指 interceptor 中 `chain.proceed()` 前后的逻辑。展开回调深度使用 `try/finally` 成对增减；跳过原方法直接返回，修改参数则复制参数数组后 `chain.proceed(args)`。
 
@@ -131,15 +133,15 @@ Android 15（API 35，ColorOS 15 引入分离模式）是安装下限。其他�
 | `expansionCallbackDepth` | 只在原始展开／展开方向手势结束回调内屏蔽互斥收起 |
 | `leader` | 最近联动或触摸的栏；退出适用状态时决定关闭哪一栏，不是帧进度来源 |
 | `routingTouch` | 在 ACTION_DOWN 决定是否接管此次手势，避免中途截断初始展开 |
-| `touchOnQs` / `dispatchingQs` | 固定此次手势的目标及限定 QS 按钮拦截豁免范围 |
+| `touchOnQs` / `dispatchingQs` | 固定展开后手势的目标及控制上滑提前收起触发范围 |
+| `openingDualTouch` / `openingQsFling*` | 标记收起态顶部下拉的双通道同步分发状态，并在抬手时按控制中心判定对齐两侧 fling 方向 |
 
 展开的调用顺序：
 
-1. 顶部任一侧下拉走原生通知入口。
-2. 首个正展开进度，或原生 expand fling，触发 `onFling(source, true)`。
-3. 模块设置共存标记，并用 `syncing` 防止另一栏的同步回调递归联动。
-4. 通知发起时调用 `expandQSPanel(true)`；QS 发起时调用通知 `expand(true)`。
-5. 两套原生动画各自更新，模块只处理共存、位置、图标和必要的触摸路由。
+1. 顶部任一侧下拉走原生控制中心入口（`getDownOnQsArea` 返回 `true`），由控制中心原生 `separateqs_fake_status_layout` 处理顶部状态栏无缝过渡。
+2. 当两栏处于收起态收到 `ACTION_DOWN` 时，在控制中心原生接收触摸事件的同时，将克隆后的同一组原生 `MotionEvent` 流同步分发给 `notificationPanelView`，使左右两栏与背景模糊均原生跟手移动，不在首像素抢跑 `expand(true)`。
+3. 抬手（`ACTION_UP` / `ACTION_CANCEL`）时，记录控制中心 `QSPanelAnimatorManager.onFling` 的展开／取消判定，并在 `NotificationPanelViewController.fling` 中对齐方向；若某侧未产生触摸 fling（如极短手势或非触摸触发的桌面下滑），自动回退到原生 `expand(true)` / `collapse(...)` 同步。
+4. 两套原生动画各自更新，模块只处理共存、位置、重复元素隐藏与触摸路由。
 
 关闭时，通知 `fling` 或 QS `onFling` 给出 expand=false。模块调用另一栏的通知 `collapse(false, 1f, cause)` 或 `collapseQSPanel(true, true, false, null)`。前者的 false 是“不延迟”，不是“禁用动画”；后者第一个 true 是使用动画。
 
@@ -170,11 +172,16 @@ content.setTranslationX(translationX);
 
 容器宽度、通知数据和垂直排列不变。普通关闭仍保留居中位置，避免末帧恢复原 X 带来横向跳动；只有退出适用状态或错误禁用时调用 `restore()`。
 
-通知侧简单标题区在 `onInit` 后才膨胀，因此重复图标延迟查找，保存原 alpha 后隐藏。只隐藏指定图标组，不隐藏时钟、通知设置按钮或右侧状态图标。`restore()` 恢复通知容器原 X 及图标原 alpha。
+通知侧简单标题区与控制中心顶部容器在 `onInit` 后才膨胀，因此重复元素均延迟查找并记录原始可见性／位移，双栏期间以 `View.INVISIBLE` 隐藏（不改变原有布局尺寸与无缝动画对齐目标）：
+
+- 左侧通知区：隐藏 `simple_qs_footer/quick_qs_status_icons`（保留左侧时钟、日期、运营商和通知设置按钮），屏蔽 `simple_qs_fake_status_layout` / `simple_qs_fixed_fake_status_layout`（含通用 `*FakeFrame` 回退）的冗余假状态栏子视图，并对 `keyguard_header` 做反向 `translationX` 补偿。
+- 右侧控制中心：隐藏 `qs_date_container` / `oplus_qs_clock` / `oplus_qs_date`（含通用 `QSClock` / `QSDate` 回退）的重复时钟与日期星期，以及 `qs_status_bar_container_layout` 内的 `qs_carrier_text`（含单子容器与 `CarrierText` 回退），保留编辑／设置／更多按钮与右上角状态图标。
+
+`restore()` 恢复通知容器与 `keyguard_header` 原 X 位移以及所有隐藏视图的原始可见性。
 
 ## 8. 触摸命中与生命周期
 
-两个页根视图覆盖整屏，即使空白也会抢事件。初次展开保持原生手势；双栏已经出现后的新 ACTION_DOWN 才启用模块路由。
+两个页根视图覆盖整屏，即使空白也会抢事件。收起态的初始顶部下拉通过双通道同步分发让两侧原生跟手展开；双栏已经出现后的新 `ACTION_DOWN` 才启用模块的左右分栏触摸路由。
 
 - 右栏或两侧空白：交给 QS manager 的原生 `dispatchTouchEvent`，复用轻点、上滑关闭和原生开关处理。
 - 实际通知行：由原生 stack 的 `getChildAtPosition` 判断，保留点击、划除和滚动。
@@ -182,7 +189,7 @@ content.setTranslationX(translationX);
 - 通知触摸：复制 MotionEvent，将屏幕坐标减去内容容器的实际屏幕位置，分发给通知容器，最后 recycle 副本。
 - 同一个手势流固定目标；ACTION_UP / ACTION_CANCEL 清理接管标记。
 
-这也绕过通知页原有的居中 QS 命中区，而不是修改通知行内部监听器。`getNtIsFullCollapsed` 豁免只覆盖 QS 分发调用栈，不全局改变通知状态。
+这也绕过通知页原有的居中 QS 命中区，而不是修改通知行内部监听器。`getNtIsFullCollapsed` 豁免覆盖双栏共存及双通道初始下拉阶段，使控制中心的无缝状态栏过渡与磁贴点击不受通知展开状态干扰。
 
 ## 9. 故障处理与适配新固件
 
