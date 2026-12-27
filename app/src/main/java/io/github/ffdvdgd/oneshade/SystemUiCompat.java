@@ -162,6 +162,11 @@ final class SystemUiCompat {
                 && params[2] == float.class && params[3] == boolean.class) {
             return 1;
         }
+        // ColorOS 17: the first boolean selects max panel height vs zero.
+        if (Arrays.equals(params, new Class<?>[]{String.class, float.class, boolean.class,
+                boolean.class, float.class})) {
+            return 2;
+        }
         // ColorOS / R8 layout where index 3 carries expand.
         if (params.length > 3 && params[3] == boolean.class) {
             return 3;
@@ -409,7 +414,9 @@ final class SystemUiCompat {
         if (m != null) return m;
         m = findMethodByPermutation(type, baseName);
         if (m != null) return m;
-        return findMethodByPermutation(type, baseName, boolean.class, Object.class);
+        m = findMethodByPermutation(type, baseName, boolean.class, Object.class);
+        if (m != null || !baseName.equals("expandQSPanel")) return m;
+        return findMethodByPermutation(type, baseName, boolean.class, boolean.class);
     }
 
     static Method resolveCollapseNotificationMethod(Class<?> type) {

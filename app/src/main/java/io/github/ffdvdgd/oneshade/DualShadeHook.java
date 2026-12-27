@@ -827,7 +827,8 @@ public final class DualShadeHook extends XposedModule {
                     "isEnableSeparateNotificationAndQS"
             };
             Field named = findFieldByNames(pagerController.getClass(),
-                    "separateNotificationAndQSState", "mSeparateNotificationAndQSState");
+                    "separateNotificationAndQSState", "mSeparateNotificationAndQSState",
+                    "panelModeRepository");
             if (named != null) {
                 Object holder = readField(named, pagerController);
                 Method getter = holder != null
@@ -986,6 +987,9 @@ public final class DualShadeHook extends XposedModule {
                 invokeMethod(method, target);
             } else if (params.length == 1) {
                 invokeMethod(method, target, true);
+            } else if (params[0] == boolean.class && params[1] == boolean.class) {
+                // Match ColorOS 17's normal QS expansion: animate and reset before opening.
+                invokeMethod(method, target, true, false);
             } else {
                 Object[] args = packPermutedArgs(method,
                         new Class<?>[]{boolean.class, Object.class},

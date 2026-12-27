@@ -105,6 +105,14 @@ ffmpeg -i review-redacted.mp4 -vf 'setpts=4*PTS' \
 
 ## 验证记录
 
+### 0.6.2 · ColorOS 17 离线适配（未实机验证）
+
+对照 [#2](https://github.com/FFDVDGD/OneShade/issues/2) 所用版本的 OPD2413 `17.0.1.200(CN01)` 全量包，检查了 SystemUI `17.99.02.1020`（179902）的接口和调用点。分离模式状态来自 `panelModeRepository`，常规展开调用 `expandQSPanel(true, false)`，通知 `fling(String, float, boolean, boolean, float)` 的第 3 个参数决定展开方向。
+
+按上述签名做 JVM 模拟时，0.6.1 在 `onInit` 后报 `Native expand/collapse entrypoints missing`，撤销全部 16 个 Hook。修复后模拟保留 16 个 Hook，通知发起的展开和收起均能联动；两个布尔值相反时，松手方向同步只改第 3 个参数。
+
+实机复测时，除 `Hooks installed` 外还要确认日志出现 `Attached to SystemUI 179902`，再检查左右下拉、短拉取消和两侧空白收起。仅有注册日志不能证明初始化成功。
+
 ### 实测环境
 
 OPD2413，Android 16 / ColorOS 16.1，固件 `OPD2413_16.0.9.400(CN01)`，SystemUI `16.99.12`（169912），KernelSU。
