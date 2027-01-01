@@ -23,7 +23,8 @@ import static io.github.ffdvdgd.oneshade.SystemUiCompat.*;
 /** Uses the real Oplus notification and QS controllers, without copying notifications. */
 public final class DualShadeHook extends XposedModule {
     private static final String TAG = "OneShade";
-    private static final String PAGER = "com.oplus.systemui.separate.OplusPanelViewPagerController";
+    private static final String PAGER_VIEW = "com.oplus.systemui.separate.OplusPanelViewPager";
+    private static final String PAGER = PAGER_VIEW + "Controller";
     private static final String NOTIFICATION = "com.android.systemui.shade.NotificationPanelViewController";
     private static final String SEPARATE_QS = "com.oplus.systemui.separate.OplusSeparateQSManager";
     private static final String[] QS_ANIMATOR_CANDIDATES = {
@@ -60,9 +61,12 @@ public final class DualShadeHook extends XposedModule {
                         + Build.VERSION.SDK_INT + "); module inactive");
                 return;
             }
-            Class<?> touch = findTouchHandlerClass(pager, loader);
+            Class<?> pagerView = findClassOrNull(PAGER_VIEW, loader);
+            Method dispatch = findTouchMethod(pagerView, "dispatchTouchEvent");
+            boolean direct = dispatch != null && dispatch.getDeclaringClass() == pagerView;
+            Class<?> touch = direct ? pagerView : findTouchHandlerClass(pager, loader);
             if (touch == null) {
-                warn("TouchHandler class not found on " + Build.MODEL + "; module inactive");
+                warn("Pager touch entry not found on " + Build.MODEL + "; module inactive");
                 return;
             }
 
@@ -135,12 +139,26 @@ public final class DualShadeHook extends XposedModule {
             // 10. Prevent pager from fading out notification panel during dual-shade.
             hookNotificationPanelAlpha(pager);
 
-            // 11. Route post-open touches between notifications and QS (required).
-            hookTouchHandler(touch);
+            // 11. Route before the pager chooses the topmost page or feeds its swipe detector.
+            if (direct) {
+                installHook(dispatch, chain -> {
+                    DualShade current = shade;
+                    if (current == null || chain.getThisObject() != current.pagerView) {
+                        return chain.proceed();
+                    }
+                    MotionEvent event = (MotionEvent) chain.getArg(0);
+                    if (event.getActionMasked() == MotionEvent.ACTION_DOWN) {
+                        current.routingTouch = current.dualVisible && current.active();
+                    }
+                    return handleTouch(chain, current, event);
+                });
+            } else {
+                hookTouchHandler(touch);
+            }
 
             log("Hooks installed on " + Build.MODEL + " (API " + Build.VERSION.SDK_INT + "); API="
                     + getApiVersion() + "; framework=" + getFrameworkVersion()
-                    + "; count=" + hooks.size());
+                    + "; count=" + hooks.size() + "; touch=" + touch.getName());
         } catch (Throwable error) {
             fail(error);
         }
@@ -501,26 +519,25 @@ public final class DualShadeHook extends XposedModule {
             if (onTouchInherited && !touch.isInstance(chain.getThisObject())) {
                 return chain.proceed();
             }
-            DualShade current = shade;
-            if (current == null || !current.active()) {
-                return chain.proceed();
-            }
-            MotionEvent event = (MotionEvent) chain.getArg(0);
-            if (!current.routingTouch) {
-                return current.handleOpeningTouch(chain, event);
-            }
-            try {
-                return current.dispatch(event);
-            } catch (Throwable error) {
-                fail(error);
-            } finally {
-                int action = event.getActionMasked();
-                if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
-                    current.routingTouch = false;
-                }
-            }
-            return chain.proceed();
+            return handleTouch(chain, shade, (MotionEvent) chain.getArg(0));
         });
+    }
+
+    private Object handleTouch(XposedInterface.Chain chain, DualShade current, MotionEvent event)
+            throws Throwable {
+        if (current == null || !current.active()) return chain.proceed();
+        if (!current.routingTouch) return current.handleOpeningTouch(chain, event);
+        try {
+            return current.dispatch(event);
+        } catch (Throwable error) {
+            fail(error);
+        } finally {
+            int action = event.getActionMasked();
+            if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                current.routingTouch = false;
+            }
+        }
+        return chain.proceed();
     }
 
     private void fail(Throwable error) {

@@ -116,7 +116,8 @@ Android 15（API 35，ColorOS 15 引入分离模式）是安装下限。其他�
 | QS `SeparateQSHost.getNtIsFullCollapsed` | before | 按原内部类名→所有内部类→QS 自身／字段类型→顶层类依次探测；双栏可见或双通道初始下拉期间返回 `true`，避免通知状态阻断控制中心拖拽、状态栏无缝动画与磁贴点击 |
 | notification `updateVisibility`（含 `$N`） | after | 自动匹配任意 `$N` 后缀及父类声明；刷新共存布局或恢复原布局 |
 | pager `updateNotificationPanelAlpha` | before | 自动定位 `float` alpha 参数位置；双栏及双通道初始下拉期间避免页控制器隐藏通知页 |
-| pager `TouchHandler` `onInterceptTouchEvent` / `onTouchEvent` | before | 必需；按原内部类名→内部类扫描→字段类型扫描定位，精确匹配 `(MotionEvent) -> boolean`；初始下拉期间同步向控制中心与通知根视图分发原生触摸事件，双栏展开后按选定栏分发手势 |
+| `OplusPanelViewPager.dispatchTouchEvent` | before | 优先使用当前面板自身声明的 `(MotionEvent) -> boolean`，在原生选页和横滑检测之前分发双栏手势 |
+| pager `TouchHandler.onInterceptTouchEvent` / `onTouchEvent` | before | 仅在面板没有独立分发入口时使用；按原内部类名→内部类扫描→字段类型扫描定位。两种入口均不可用时停用模块 |
 
 “before / after”指 interceptor 中 `chain.proceed()` 前后的逻辑。展开回调深度使用 `try/finally` 成对增减；跳过原方法直接返回，修改参数则复制参数数组后 `chain.proceed(args)`。
 
@@ -181,7 +182,9 @@ content.setTranslationX(translationX);
 
 ## 8. 触摸命中与生命周期
 
-两个页根视图覆盖整屏，即使空白也会抢事件。收起态的初始顶部下拉通过双通道同步分发让两侧原生跟手展开；双栏已经出现后的新 `ACTION_DOWN` 才启用模块的左右分栏触摸路由。
+两个页根视图覆盖整屏，即使空白也会抢事件。ColorOS 17 的 `TouchHandler` 会选择目标页并将事件送入 `OplusAxisSwipeDetector`。模块在当前 `OplusPanelViewPager` 入口接管双栏手势，让横滑只作用于按下时命中的内容。两种入口只安装一种，启动日志中的 `touch=` 记录实际入口。
+
+收起态的初始顶部下拉通过双通道同步分发让两侧原生跟手展开；双栏已经出现后的新 `ACTION_DOWN` 才启用模块的左右分栏触摸路由。
 
 - 右栏或两侧空白：交给 QS manager 的原生 `dispatchTouchEvent`，复用轻点、上滑关闭和原生开关处理。
 - 实际通知行：由原生 stack 的 `getChildAtPosition` 判断，保留点击、划除和滚动。
